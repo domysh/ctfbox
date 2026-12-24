@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
+	"sort"
 	"strconv"
 	"time"
 
@@ -31,7 +33,7 @@ type PeerTraffic struct {
 }
 
 type TrafficSample struct {
-	Kind    string `json:"kind"` // "vm" (towards a vulnbox) or "vpn" (player tunnel)
+	Kind    string `json:"kind"` // who sent it: "vm" (a vulnbox) or "vpn" (a player tunnel)
 	SrcTeam int    `json:"src_team"`
 	DstTeam int    `json:"dst_team"`
 	Bytes   int64  `json:"bytes"`
@@ -228,8 +230,7 @@ func handleAdminPeerTraffic(w http.ResponseWriter, r *http.Request) {
 		ColumnExpr("sum(tx) AS tx").
 		ColumnExpr("max(handshake) AS handshake").
 		Where("at >= ?", since).
-		GroupExpr("team_id, profile, address").
-		OrderExpr("team_id ASC, profile ASC")
+		GroupExpr("team_id, profile, address")
 	if team := r.URL.Query().Get("team"); team != "" {
 		query = query.Where("team_id = ?", team)
 	}
@@ -238,6 +239,25 @@ func handleAdminPeerTraffic(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+
+	// A suspended profile has no traffic: without a row of its own it would
+	// disappear from the panel, which is the only place to resume it from.
+	suspended := gs.SuspendedProfiles()
+	for _, address := range suspended {
+		profile := describeProfile(address, true)
+		if team := r.URL.Query().Get("team"); team != "" && team != strconv.Itoa(profile.TeamID) {
+			continue
+		}
+		if !slices.ContainsFunc(rows, func(row peerRow) bool { return row.Address == address }) {
+			rows = append(rows, peerRow{TeamID: profile.TeamID, Profile: profile.Profile, Address: address})
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].TeamID != rows[j].TeamID {
+			return rows[i].TeamID < rows[j].TeamID
+		}
+		return rows[i].Profile < rows[j].Profile
+	})
 
 	type teamRow struct {
 		TeamID   int   `json:"team_id"`
@@ -249,7 +269,6 @@ func handleAdminPeerTraffic(w http.ResponseWriter, r *http.Request) {
 	totals := make(map[int]*teamRow)
 	order := make([]int, 0)
 	recent := time.Now().Add(-3 * time.Minute).Unix()
-	suspended := gs.SuspendedProfiles()
 	for _, row := range rows {
 		entry, ok := totals[row.TeamID]
 		if !ok {

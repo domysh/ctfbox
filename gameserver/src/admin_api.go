@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -26,9 +31,6 @@ import (
 	source address matches the AllowedIPs of the peer that signed it. Holding an
 	admin profile is therefore what proves you are an organizer, and there is no
 	extra secret to leak, rotate or type into a laptop at a competition desk.
-
-	The loopback address is allowed too, so that the organizers can still drive
-	the API with `docker exec` on the control node if they lose VPN access.
 */
 
 // adminVPNNetwork is the subnet confgen.py hands to the admin WireGuard
@@ -67,10 +69,27 @@ func isAdminRequest(r *http.Request) bool {
 	return ip != nil && adminNetwork.Contains(ip)
 }
 
+// foreignOrigin tells whether another website is making this request. The tunnel
+// address vouches for the organizer's whole browser, so any page open in it
+// could otherwise ban a team or end the game. Scripts send no Origin at all,
+// and in debug mode the frontend is served by its own dev server.
+func foreignOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" || conf.Debug {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	return err != nil || parsed.Host != r.Host
+}
+
 func adminOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !isAdminRequest(r) {
 			http.Error(w, "The control room is only reachable from an admin VPN profile", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && foreignOrigin(r) {
+			http.Error(w, "Cross-origin request refused", http.StatusForbidden)
 			return
 		}
 		next(w, r)
@@ -139,9 +158,8 @@ type adminOverview struct {
 }
 
 func handleAdminOverview(w http.ResponseWriter, r *http.Request) {
-	round := db.GetExposedRound()
 	writeJSON(w, adminOverview{
-		Round:        round,
+		Round:        db.GetExposedRound(),
 		Settings:     gs.Settings(),
 		NetworkState: gs.NetworkState(),
 		Node:         processNode,
@@ -151,7 +169,7 @@ func handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		Capacity:     registry.Capacity(),
 		Teams:        len(gs.Teams()),
 		Services:     len(gs.Services()),
-		NextRoundAt:  calcRoundStartTime(uint(round + 2)).Format(time.RFC3339),
+		NextRoundAt:  calcRoundStartTime(uint(nextRound.Load())).Format(time.RFC3339),
 		ServerTime:   time.Now().Format(time.RFC3339),
 	})
 }
@@ -186,79 +204,44 @@ func handleAdminPatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	configPatch := map[string]interface{}{}
-	changed := make([]string, 0)
-
-	if patch.TickTime != nil && *patch.TickTime > 0 {
-		writeSetting(setTickTime, strconv.FormatInt(*patch.TickTime, 10))
-		configPatch["tick_time"] = *patch.TickTime
-		changed = append(changed, "tick_time")
-	}
-	if patch.FlagExpireTicks != nil && *patch.FlagExpireTicks > 0 {
-		writeSetting(setFlagExpireTicks, strconv.FormatInt(*patch.FlagExpireTicks, 10))
-		configPatch["flag_expire_ticks"] = *patch.FlagExpireTicks
-		changed = append(changed, "flag_expire_ticks")
-	}
-	if patch.InitialServiceScore != nil && *patch.InitialServiceScore > 0 {
-		writeSetting(setInitialScore, strconv.FormatFloat(*patch.InitialServiceScore, 'f', -1, 64))
-		configPatch["initial_service_score"] = *patch.InitialServiceScore
-		changed = append(changed, "initial_service_score")
-	}
-	if patch.MaxFlagsPerRequest != nil && *patch.MaxFlagsPerRequest > 0 {
-		writeSetting(setMaxFlags, strconv.Itoa(*patch.MaxFlagsPerRequest))
-		configPatch["max_flags_per_request"] = *patch.MaxFlagsPerRequest
-		changed = append(changed, "max_flags_per_request")
+	// Nothing is written until the whole request has been validated.
+	changes := map[string]interface{}{}
+	if err := errors.Join(
+		patchNumber(changes, setTickTime, patch.TickTime, false),
+		patchNumber(changes, setFlagExpireTicks, patch.FlagExpireTicks, false),
+		patchNumber(changes, setInitialScore, patch.InitialServiceScore, false),
+		patchNumber(changes, setMaxFlags, patch.MaxFlagsPerRequest, false),
+		patchNumber(changes, setSubmissionTmo, patch.SubmissionTimeout, true),
+		patchNumber(changes, setGraceTime, patch.GraceTime, true),
+		patchNumber(changes, setCheckerTimeout, patch.CheckerTimeout, false),
+		patchTime(changes, setEndTime, patch.EndTime),
+		patchTime(changes, setFreezeAt, patch.ScoreboardFreezeAt),
+	); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	if patch.ClearSubmissionTmo {
-		writeSetting(setSubmissionTmo, "")
-		configPatch["submission_timeout"] = nil
-		changed = append(changed, "submission_timeout")
-	} else if patch.SubmissionTimeout != nil {
-		writeSetting(setSubmissionTmo, strconv.FormatFloat(*patch.SubmissionTimeout, 'f', -1, 64))
-		configPatch["submission_timeout"] = *patch.SubmissionTimeout
-		changed = append(changed, "submission_timeout")
-	}
-	if patch.GraceTime != nil && *patch.GraceTime >= 0 {
-		writeSetting(setGraceTime, strconv.FormatInt(*patch.GraceTime, 10))
-		configPatch["grace_time"] = *patch.GraceTime
-		changed = append(changed, "grace_time")
-	}
-	if patch.CheckerTimeout != nil && *patch.CheckerTimeout > 0 {
-		writeSetting(setCheckerTimeout, strconv.FormatInt(*patch.CheckerTimeout, 10))
-		configPatch["checker_timeout"] = *patch.CheckerTimeout
-		changed = append(changed, "checker_timeout")
+		changes[setSubmissionTmo] = nil
 	}
 	if patch.ClearEndTime {
-		writeSetting(setEndTime, "")
-		configPatch["end_time"] = nil
-		changed = append(changed, "end_time")
-	} else if patch.EndTime != nil {
-		parsed, err := time.Parse(time.RFC3339, *patch.EndTime)
-		if err != nil {
-			http.Error(w, "Invalid end_time, expected RFC3339", http.StatusBadRequest)
-			return
-		}
-		writeSetting(setEndTime, parsed.Format(time.RFC3339))
-		configPatch["end_time"] = parsed.Format(time.RFC3339)
-		changed = append(changed, "end_time")
+		changes[setEndTime] = nil
 	}
 	if patch.ClearFreezeTime {
-		gs.SetScoreboardFreezeAt(nil)
-		changed = append(changed, "scoreboard_freeze_time")
-	} else if patch.ScoreboardFreezeAt != nil {
-		parsed, err := time.Parse(time.RFC3339, *patch.ScoreboardFreezeAt)
-		if err != nil {
-			http.Error(w, "Invalid scoreboard_freeze_time, expected RFC3339", http.StatusBadRequest)
-			return
-		}
-		gs.SetScoreboardFreezeAt(&parsed)
-		changed = append(changed, "scoreboard_freeze_time")
+		changes[setFreezeAt] = nil
 	}
 
-	if len(configPatch) > 0 {
-		if err := patchConfigFile(configPatch); err != nil {
-			log.Errorf("Error writing config.json: %v", err)
-		}
+	if patch.TickTime != nil {
+		newLen := time.Duration(*patch.TickTime) * time.Second
+		db.SetStartTime(clockForTick(gs.Settings(), newLen, nextRound.Load()))
+	}
+	changed := make([]string, 0, len(changes))
+	for key, value := range changes {
+		writeSetting(key, settingText(value))
+		changed = append(changed, key)
+	}
+	sort.Strings(changed)
+	if err := patchConfigFile(changes); err != nil {
+		log.Errorf("Error writing config.json: %v", err)
 	}
 	ReloadState()
 	invalidateAllCaches()
@@ -266,7 +249,33 @@ func handleAdminPatchSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, gs.Settings())
 }
 
+// patchNumber and patchTime add a validated field of a settings patch to the
+// changes; a field that was not sent is left alone.
+func patchNumber[T int | int64 | float64](changes map[string]interface{}, key string, value *T, zeroAllowed bool) error {
+	if value == nil {
+		return nil
+	}
+	if *value < 0 || (*value == 0 && !zeroAllowed) {
+		return fmt.Errorf("invalid %s: %v", key, *value)
+	}
+	changes[key] = *value
+	return nil
+}
+
+func patchTime(changes map[string]interface{}, key string, value *string) error {
+	if value == nil {
+		return nil
+	}
+	parsed, err := time.Parse(time.RFC3339, *value)
+	if err != nil {
+		return fmt.Errorf("invalid %s, expected RFC3339", key)
+	}
+	changes[key] = parsed.Format(time.RFC3339)
+	return nil
+}
+
 // ----------------------------------------------------------------------------
+// teams// ----------------------------------------------------------------------------
 // teams
 // ----------------------------------------------------------------------------
 
@@ -355,21 +364,22 @@ func handleAdminPatchTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if patch.NetworkBanned != nil {
-		var routeErr error
-		if *patch.NetworkBanned {
-			routeErr = CtfRouteBanTeam(teamID)
-		} else {
-			routeErr = CtfRouteUnbanTeam(teamID)
-		}
-		if routeErr != nil {
-			log.Errorf("Error applying network ban on team %v: %v", teamID, routeErr)
-		}
-	}
-
+	// Reload first: a router checking in between the broadcast and the reload
+	// would be told the old bans and undo this one.
 	ReloadState()
 	invalidateAllCaches()
 	syncTeamsToConfigFile()
+
+	if patch.NetworkBanned != nil {
+		apply := CtfRouteUnbanTeam
+		if *patch.NetworkBanned {
+			apply = CtfRouteBanTeam
+		}
+		if err := apply(teamID); err != nil {
+			log.Errorf("Error applying network ban on team %v: %v", teamID, err)
+		}
+	}
+
 	auditLog(adminActor(r), "team.update", strconv.Itoa(teamID), strings.Join(changes, ","))
 	writeJSON(w, gs.TeamByID(teamID))
 }
@@ -394,14 +404,7 @@ func syncTeamsToConfigFile() {
 }
 
 func genToken() string {
-	const alphabet = "0123456789abcdef"
-	randLock.Lock()
-	defer randLock.Unlock()
-	out := make([]byte, 64)
-	for i := range out {
-		out[i] = alphabet[randSrc.Intn(len(alphabet))]
-	}
-	return string(out)
+	return randomString("0123456789abcdef", 64)
 }
 
 // ----------------------------------------------------------------------------
@@ -414,6 +417,10 @@ func handleAdminServices(w http.ResponseWriter, r *http.Request) {
 
 func handleAdminPatchService(w http.ResponseWriter, r *http.Request) {
 	name := mux.Vars(r)["service"]
+	if !slices.Contains(gs.ServiceNames(), name) {
+		http.Error(w, "Unknown service", http.StatusNotFound)
+		return
+	}
 	var patch struct {
 		Enabled     *bool    `json:"enabled"`
 		Weight      *float64 `json:"weight"`
@@ -505,16 +512,24 @@ func handleAdminFreeze(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, gs.Settings())
 		return
 	}
+	if !req.Frozen {
+		// A scheduled freeze that already happened would hit again at the next
+		// round; one still to come stays planned.
+		if at := gs.Settings().ScoreboardFreezeAt; at != nil && !at.After(time.Now()) {
+			gs.SetScoreboardFreezeAt(nil)
+		}
+		gs.SetScoreboardFreeze(false, -1)
+		auditLog(adminActor(r), "scoreboard.unfreeze", "", "")
+		writeJSON(w, gs.Settings())
+		return
+	}
 	round := db.GetExposedRound()
 	if req.Round != nil {
 		round = *req.Round
 	}
-	gs.SetScoreboardFreeze(req.Frozen, round)
-	if req.Frozen {
-		auditLog(adminActor(r), "scoreboard.freeze", "", "round "+strconv.Itoa(round))
-	} else {
-		auditLog(adminActor(r), "scoreboard.unfreeze", "", "")
-	}
+	round = max(round, 0)
+	gs.SetScoreboardFreeze(true, round)
+	auditLog(adminActor(r), "scoreboard.freeze", "", "round "+strconv.Itoa(round))
 	writeJSON(w, gs.Settings())
 }
 
@@ -536,7 +551,6 @@ func handleAdminReload(w http.ResponseWriter, r *http.Request) {
 	ReloadState()
 	initScoreboard()
 	invalidateAllCaches()
-	applyNetworkBans()
 	auditLog(adminActor(r), "state.reload", "", "")
 	writeJSON(w, map[string]interface{}{"teams": len(gs.Teams()), "services": len(gs.Services())})
 }
@@ -555,7 +569,10 @@ func handleAdminWorkers(w http.ResponseWriter, r *http.Request) {
 
 func handleAdminDropWorker(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["worker_id"]
-	registry.Remove(id)
+	if !registry.Remove(id) {
+		http.Error(w, "Not a remote worker", http.StatusNotFound)
+		return
+	}
 	auditLog(adminActor(r), "worker.drop", id, "")
 	w.WriteHeader(http.StatusOK)
 }

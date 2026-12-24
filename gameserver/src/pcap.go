@@ -3,17 +3,22 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"game/db"
 	"game/log"
 )
 
@@ -43,7 +48,7 @@ type pcapNode struct {
 func routerNodesForPcap() []pcapNode {
 	nodes := make([]pcapNode, 0)
 	for _, node := range conf.Nodes {
-		if !node.HasRole("vpn") && !node.HasRole("router") {
+		if !node.RunsRouter() {
 			continue
 		}
 		if node.Name == processNode {
@@ -58,10 +63,6 @@ func routerNodesForPcap() []pcapNode {
 			continue
 		}
 		nodes = append(nodes, pcapNode{Name: node.Name, URL: "http://" + address + ":8090"})
-	}
-	if len(nodes) == 0 {
-		// Single machine: no topology declared, one router next door.
-		nodes = append(nodes, pcapNode{Name: processNode, URL: "http://router:8090"})
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
 	return nodes
@@ -81,6 +82,25 @@ type pcapNodeStatus struct {
 	Error         string   `json:"error,omitempty"`
 }
 
+var pcapStatusClient = &http.Client{Timeout: 10 * time.Second}
+
+func fetchPcapStatus(ctx context.Context, node pcapNode) (status pcapNodeStatus, err error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", node.URL+"/pcap/status", nil)
+	if err != nil {
+		return status, err
+	}
+	req.Header.Set("X-Token", conf.Token)
+	resp, err := pcapStatusClient.Do(req)
+	if err != nil {
+		return status, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return status, fmt.Errorf("agent returned %d", resp.StatusCode)
+	}
+	return status, json.NewDecoder(resp.Body).Decode(&status)
+}
+
 func handleAdminPcapStatus(w http.ResponseWriter, r *http.Request) {
 	nodes := routerNodesForPcap()
 	results := make([]pcapNodeStatus, len(nodes))
@@ -90,28 +110,8 @@ func handleAdminPcapStatus(w http.ResponseWriter, r *http.Request) {
 		wg.Add(1)
 		go func(index int, node pcapNode) {
 			defer wg.Done()
-			status := pcapNodeStatus{Node: node.Name}
-			req, err := http.NewRequest("GET", node.URL+"/pcap/status", nil)
+			status, err := fetchPcapStatus(r.Context(), node)
 			if err != nil {
-				status.Error = err.Error()
-				results[index] = status
-				return
-			}
-			req.Header.Set("X-Token", conf.Token)
-			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Do(req)
-			if err != nil {
-				status.Error = err.Error()
-				results[index] = status
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				status.Error = fmt.Sprintf("agent returned %d", resp.StatusCode)
-				results[index] = status
-				return
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
 				status.Error = err.Error()
 			}
 			status.Node = node.Name
@@ -135,6 +135,9 @@ func handleAdminPcapStatus(w http.ResponseWriter, r *http.Request) {
 
 // pcapRange turns whatever the organizers asked for into an absolute time
 // range. Everything is optional: no bound at all means the whole capture.
+//
+// A round is looked up rather than computed: a pause or a different tick length
+// moves the clock, and only the flags remember when a past round began.
 func pcapRange(r *http.Request) (start *float64, end *float64) {
 	q := r.URL.Query()
 
@@ -147,8 +150,7 @@ func pcapRange(r *http.Request) (start *float64, end *float64) {
 			return &parsed
 		}
 		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-			seconds := float64(parsed.UnixNano()) / 1e9
-			return &seconds
+			return unixSeconds(parsed)
 		}
 		return nil
 	}
@@ -159,49 +161,60 @@ func pcapRange(r *http.Request) (start *float64, end *float64) {
 	// thinks about "when did this happen".
 	if raw := q.Get("from_round"); raw != "" {
 		if round, err := strconv.Atoi(raw); err == nil && round >= 0 {
-			at := float64(calcRoundStartTime(uint(round)).UnixNano()) / 1e9
-			start = &at
+			start = unixSeconds(roundStartedAt(r.Context(), round))
 		}
 	}
 	if raw := q.Get("to_round"); raw != "" {
 		if round, err := strconv.Atoi(raw); err == nil && round >= 0 {
 			// Inclusive: the end of the last round the organizer named.
-			at := float64(calcRoundStartTime(uint(round+1)).UnixNano()) / 1e9
-			end = &at
+			end = unixSeconds(roundStartedAt(r.Context(), round+1))
 		}
 	}
 	if raw := q.Get("minutes"); raw != "" {
 		if minutes, err := strconv.Atoi(raw); err == nil && minutes > 0 {
-			at := float64(time.Now().Add(-time.Duration(minutes)*time.Minute).UnixNano()) / 1e9
-			start = &at
+			start = unixSeconds(time.Now().Add(-time.Duration(minutes) * time.Minute))
 			end = nil
 		}
 	}
 	return start, end
 }
 
-func pcapNodeQuery(r *http.Request, start, end *float64) string {
-	params := make([]string, 0, 4)
-	if start != nil {
-		params = append(params, fmt.Sprintf("from=%.3f", *start))
-	}
-	if end != nil {
-		params = append(params, fmt.Sprintf("to=%.3f", *end))
-	}
-	if teams := r.URL.Query().Get("teams"); teams != "" {
-		params = append(params, "teams="+teams)
-	}
-	if filter := r.URL.Query().Get("filter"); filter != "" {
-		params = append(params, "filter="+filter)
-	}
-	if len(params) == 0 {
-		return ""
-	}
-	return "?" + strings.Join(params, "&")
+func unixSeconds(at time.Time) *float64 {
+	seconds := float64(at.UnixNano()) / 1e9
+	return &seconds
 }
 
-func fetchNodePcap(node pcapNode, query string) (io.ReadCloser, error) {
-	req, err := http.NewRequest("GET", node.URL+"/pcap/download"+query, nil)
+// roundStartedAt is when a round really began: its flags are created first.
+func roundStartedAt(ctx context.Context, round int) time.Time {
+	var at sql.NullTime
+	if err := conn.NewSelect().Model((*db.Flag)(nil)).ColumnExpr("min(created_at)").
+		Where("round >= ?", round).Scan(ctx, &at); err != nil {
+		log.Errorf("Error looking for the start of round %v: %v", round, err)
+	}
+	if at.Valid {
+		return at.Time
+	}
+	return calcRoundStartTime(uint(round))
+}
+
+func pcapNodeQuery(r *http.Request, start, end *float64) string {
+	params := url.Values{}
+	if start != nil {
+		params.Set("from", fmt.Sprintf("%.3f", *start))
+	}
+	if end != nil {
+		params.Set("to", fmt.Sprintf("%.3f", *end))
+	}
+	for _, name := range []string{"teams", "filter"} {
+		if value := r.URL.Query().Get(name); value != "" {
+			params.Set(name, value)
+		}
+	}
+	return params.Encode()
+}
+
+func fetchNodePcap(ctx context.Context, node pcapNode, query string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", node.URL+"/pcap/download?"+query, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -211,8 +224,14 @@ func fetchNodePcap(node pcapNode, query string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("node %s returned %d", node.Name, resp.StatusCode)
+		defer resp.Body.Close()
+		var answer struct {
+			Error string `json:"error"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&answer) != nil || answer.Error == "" {
+			answer.Error = fmt.Sprintf("agent returned %d", resp.StatusCode)
+		}
+		return nil, errors.New(answer.Error)
 	}
 	return resp.Body, nil
 }
@@ -232,9 +251,24 @@ const (
 	pcapRecordHeaderLen = 16
 )
 
+// pcapBody remembers why a node stopped sending. A capture cut off in the middle
+// of a packet is normal, a connection that broke is not.
+type pcapBody struct {
+	io.ReadCloser
+	err error
+}
+
+func (b *pcapBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
+}
+
 type pcapStream struct {
 	node   string
-	body   io.ReadCloser
+	body   *pcapBody
 	reader *bufio.Reader
 
 	endian    binary.ByteOrder
@@ -256,12 +290,13 @@ type pcapStream struct {
 // openPcapStream reads the global header, which is what tells us whether the
 // node has anything to say at all.
 func openPcapStream(node string, body io.ReadCloser) (*pcapStream, error) {
-	reader := bufio.NewReaderSize(body, 1<<16)
+	source := &pcapBody{ReadCloser: body}
+	reader := bufio.NewReaderSize(source, 1<<16)
 	header := make([]byte, pcapGlobalHeaderLen)
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return nil, err
 	}
-	stream := &pcapStream{node: node, body: body, reader: reader}
+	stream := &pcapStream{node: node, body: source, reader: reader}
 	switch {
 	case bytes.Equal(header[:4], []byte{0xd4, 0xc3, 0xb2, 0xa1}):
 		stream.endian, stream.ticks = binary.LittleEndian, 1_000_000
@@ -307,10 +342,6 @@ func (s *pcapStream) next() {
 	s.ok = true
 }
 
-func (s *pcapStream) close() {
-	s.body.Close()
-}
-
 // handleAdminPcapDownload streams the requested slice as one capture file, with
 // the packets of every router interleaved in timestamp order.
 func handleAdminPcapDownload(w http.ResponseWriter, r *http.Request) {
@@ -319,7 +350,7 @@ func handleAdminPcapDownload(w http.ResponseWriter, r *http.Request) {
 	nodes := routerNodesForPcap()
 	stamp := time.Now().Format("20060102-150405")
 
-	auditLog(adminActor(r), "pcap.download", "", strings.TrimPrefix(query, "?"))
+	auditLog(adminActor(r), "pcap.download", "", query)
 
 	// This response is the one place where the API's 60 second write deadline
 	// is wrong: a wide slice of a busy game legitimately takes minutes, and
@@ -330,27 +361,33 @@ func handleAdminPcapDownload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	streams := make([]*pcapStream, 0, len(nodes))
+	failures := make([]string, 0)
+	skip := func(node pcapNode, err error) {
+		log.Warningf("Skipping capture of %v: %v", node.Name, err)
+		failures = append(failures, node.Name+": "+err.Error())
+	}
 	for _, node := range nodes {
-		body, err := fetchNodePcap(node, query)
+		body, err := fetchNodePcap(r.Context(), node, query)
 		if err != nil {
-			log.Warningf("Skipping capture of %v: %v", node.Name, err)
+			skip(node, err)
 			continue
 		}
 		stream, err := openPcapStream(node.Name, body)
 		if err != nil {
-			log.Warningf("Skipping capture of %v: %v", node.Name, err)
+			skip(node, err)
 			body.Close()
 			continue
 		}
 		streams = append(streams, stream)
 	}
 	if len(streams) == 0 {
-		http.Error(w, "no router returned a capture", http.StatusBadGateway)
+		http.Error(w, "No router returned a capture. "+strings.Join(failures, "; "), http.StatusBadGateway)
 		return
 	}
+	opened := streams
 	defer func() {
-		for _, stream := range streams {
-			stream.close()
+		for _, stream := range opened {
+			stream.body.Close()
 		}
 	}()
 
@@ -360,7 +397,7 @@ func handleAdminPcapDownload(w http.ResponseWriter, r *http.Request) {
 	// silently corrupting the file.
 	linkType := streams[0].linkType
 	snapLen := uint32(0)
-	kept := streams[:0]
+	kept := make([]*pcapStream, 0, len(streams))
 	for _, stream := range streams {
 		if stream.linkType != linkType {
 			log.Warningf("Skipping capture of %v: link type %d, expected %d",
@@ -381,26 +418,42 @@ func handleAdminPcapDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition",
 		fmt.Sprintf(`attachment; filename="ctfbox-%s.pcap"`, stamp))
 
+	// The status code is long gone if a node breaks halfway: aborting the
+	// response is the only way left to tell a truncated capture from a whole one.
+	abort := func(reason error) {
+		log.Warningf("Capture download interrupted: %v", reason)
+		panic(http.ErrAbortHandler)
+	}
 	out := bufio.NewWriterSize(w, 1<<16)
-	defer out.Flush()
 
 	// A single router needs no merging at all, which is the case on every
 	// deployment that runs on one machine: pass its capture straight through
 	// instead of decoding every packet only to write it back unchanged.
 	if len(streams) == 1 {
-		if _, err := out.Write(streams[0].rawHeader); err != nil {
-			return
+		_, err := out.Write(streams[0].rawHeader)
+		if err == nil {
+			_, err = io.Copy(out, streams[0].reader)
 		}
-		if _, err := io.Copy(out, streams[0].reader); err != nil {
-			log.Debugf("Capture download interrupted: %v", err)
+		if err == nil {
+			err = out.Flush()
+		}
+		if err != nil {
+			abort(err)
 		}
 		return
 	}
 
 	packets, err := mergePcapStreams(out, streams, linkType, snapLen)
+	if err == nil {
+		err = out.Flush()
+	}
 	if err != nil {
-		log.Debugf("Capture download interrupted: %v", err)
-		return
+		abort(err)
+	}
+	for _, stream := range streams {
+		if stream.body.err != nil {
+			abort(fmt.Errorf("node %s: %w", stream.node, stream.body.err))
+		}
 	}
 	log.Debugf("Served %d packets merged from %d routers", packets, len(streams))
 }

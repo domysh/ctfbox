@@ -1,6 +1,10 @@
 FROM python:3.6-slim
 
-RUN apt-get update && apt-get install -y socat gcc g++ make libffi-dev libssl-dev
+# Debian 11 is out of support and its packages are leaving the mirrors: use the
+# snapshot this image was built from, which its sources.list carries commented out.
+RUN sed -i -e '/^deb /d' -e 's/^# deb /deb /' /etc/apt/sources.list && \
+    apt-get -o Acquire::Check-Valid-Until=false update && \
+    apt-get install -y socat gcc g++ make libffi-dev libssl-dev
 WORKDIR /service/
 COPY ./requirements.txt ./requirements.txt
 RUN pip install -r requirements.txt

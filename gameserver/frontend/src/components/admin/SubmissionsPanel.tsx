@@ -18,9 +18,9 @@ import {
     useSubmissionStats,
     useSubmissions,
 } from "../../scripts/admin";
-import { useStatusQuery } from "../../scripts/query";
+import { useTeamName, useTeamOptions } from "../../scripts/query";
 
-// Why a submission was refused, in the order an organizer cares about.
+// How a submission can end, in the order an organizer cares about.
 const REASON_COLORS: Record<string, string> = {
     accepted: "green",
     duplicate: "yellow",
@@ -33,57 +33,31 @@ const REASON_COLORS: Record<string, string> = {
     error: "pink",
 };
 
-const REASONS = [
-    "accepted",
-    "duplicate",
-    "own",
-    "expired",
-    "invalid",
-    "nop",
-    "banned",
-    "rate-limited",
-    "error",
-];
-
 const percent = (part: number, total: number) =>
     total === 0 ? 0 : Math.round((part / total) * 1000) / 10;
 
 export const SubmissionsPanel = () => {
-    const status = useStatusQuery();
+    const teamName = useTeamName();
+    const teamOptions = useTeamOptions();
     const services = useAdminServices();
-    const [team, setTeam] = useState<string | null>("");
-    const [victim, setVictim] = useState<string | null>("");
-    const [service, setService] = useState<string | null>("");
-    const [reason, setReason] = useState<string | null>("");
+    const [team, setTeam] = useState<string | null>(null);
+    const [victim, setVictim] = useState<string | null>(null);
+    const [service, setService] = useState<string | null>(null);
+    const [reason, setReason] = useState<string | null>(null);
     const [fromRound, setFromRound] = useState<number | string>("");
     const [toRound, setToRound] = useState<number | string>("");
 
-    const filters = useMemo(
-        () => ({
-            team: team ?? "",
-            victim: victim ?? "",
-            service: service ?? "",
-            reason: reason ?? "",
-            from_round: fromRound === "" ? "" : String(fromRound),
-            to_round: toRound === "" ? "" : String(toRound),
-        }),
-        [team, victim, service, reason, fromRound, toRound],
-    );
+    const filters = {
+        team: team ?? "",
+        victim: victim ?? "",
+        service: service ?? "",
+        reason: reason ?? "",
+        from_round: String(fromRound),
+        to_round: String(toRound),
+    };
 
     const list = useSubmissions(filters);
     const stats = useSubmissionStats(filters);
-
-    const teamName = useMemo(() => {
-        const map = new Map<number, string>();
-        for (const entry of status.data?.teams ?? [])
-            map.set(entry.id, entry.name);
-        return (id: number) => (id < 0 ? "-" : map.get(id) ?? `Team ${id}`);
-    }, [status.data]);
-
-    const teamOptions = (status.data?.teams ?? []).map((entry) => ({
-        value: String(entry.id),
-        label: `${entry.id} — ${entry.name}`,
-    }));
 
     const totals = useMemo(() => {
         const reasons = stats.data?.reasons ?? [];
@@ -151,7 +125,7 @@ export const SubmissionsPanel = () => {
                         label="Outcome"
                         placeholder="any"
                         clearable
-                        data={REASONS}
+                        data={Object.keys(REASON_COLORS)}
                         value={reason}
                         onChange={setReason}
                     />
@@ -159,6 +133,7 @@ export const SubmissionsPanel = () => {
                         size="xs"
                         w={110}
                         min={0}
+                        allowDecimal={false}
                         label="From round"
                         value={fromRound}
                         onChange={setFromRound}
@@ -167,6 +142,7 @@ export const SubmissionsPanel = () => {
                         size="xs"
                         w={110}
                         min={0}
+                        allowDecimal={false}
                         label="To round"
                         value={toRound}
                         onChange={setToRound}

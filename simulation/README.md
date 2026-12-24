@@ -18,6 +18,8 @@ machines are three machines.
 ./simulation/simulate.py down        # stop; --clean also wipes the database
 ```
 
+`up` after a plain `down` resumes the same game, with the same teams and tokens.
+
 Then open http://127.0.0.1:9090/scoreboard.
 
 ## What it is good for
@@ -67,22 +69,19 @@ The NOP team runs a box and never attacks, exactly like in a real game.
 
 ## Trying things on it
 
-```bash
-# lock the network and watch the banner appear on the scoreboard
-./run.py compose exec router ctfroute lock
+From the admin panel, lock the network and watch the banner appear on the
+scoreboard, or ban a team and watch its bot stop scoring. (`ctfroute lock` on
+one router does not last: the router goes back to the state of the game server.)
 
-# ban a team and watch its bot stop scoring
-./run.py compose exec router ctfroute ban 2
-```
-
-For the admin panel, connect with
+To reach the panel, connect with
 `router/configs-ctfbox-sim/admins/admin-1.conf`: like any CTFBox deployment,
 the control room answers only to an admin VPN profile. The profile points at
 `127.0.0.1` — everything runs on this machine — so you can import it into
 WireGuard and open the dashboard straight away.
 
-Prefix those `run.py` calls with the simulation's environment:
+`run.py` works on the simulation too, with its environment:
 
 ```bash
 export CTFBOX_CONFIG=config.simulation.json CTFBOX_PROJECT=ctfbox-sim
+./run.py compose exec router ctfroute status
 ```

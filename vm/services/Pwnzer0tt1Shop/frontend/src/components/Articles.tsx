@@ -63,7 +63,7 @@ const SingleArticle = ({ article }:{ article: Article }) => {
                                 queryClient.invalidateQueries({ queryKey: ['user'] })
                             }).catch((err)=>{
                                 setSuccess(false)
-                                setError(err.response.data.message)
+                                setError(err.response?.data?.message || 'An error occurred')
                             })
                     }}
                 >{article.purchased? "Already purchased.": "Buy"}</button>

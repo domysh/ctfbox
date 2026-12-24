@@ -10,6 +10,7 @@ import {
     Group,
     List,
     MultiSelect,
+    NumberInput,
     SimpleGrid,
     Space,
     Stack,
@@ -17,8 +18,10 @@ import {
     Table,
     Text,
     TextInput,
+    TextInputProps,
     Tooltip,
 } from "@mantine/core";
+import { useState } from "react";
 import { NumberField } from "./NumberField";
 import { MdAdd, MdDelete, MdWarningAmber } from "react-icons/md";
 import { FaSitemap } from "react-icons/fa6";
@@ -28,6 +31,7 @@ import {
     Node,
     defaultNode,
     rolesPatch,
+    runsRouter,
 } from "@/lib/config";
 import { topologySummary, validateTopology } from "@/lib/topology";
 import { SectionCard } from "./SectionCard";
@@ -39,6 +43,33 @@ const parseIds = (value: string): number[] =>
         .filter((id) => Number.isInteger(id) && id >= 0);
 
 const formatIds = (ids: number[]): string => ids.join(", ");
+
+/**
+ * The list is only normalized when the field is left: rewriting it at every key
+ * would eat the comma just typed, and no second id could ever follow.
+ */
+const IdsField = ({
+    ids,
+    onIdsChange,
+    ...props
+}: Omit<TextInputProps, "value" | "onChange" | "onBlur"> & {
+    ids: number[];
+    onIdsChange: (ids: number[]) => void;
+}) => {
+    const [draft, setDraft] = useState<string | null>(null);
+    return (
+        <TextInput
+            {...props}
+            placeholder="auto"
+            value={draft ?? formatIds(ids)}
+            onChange={(event) => {
+                setDraft(event.currentTarget.value);
+                onIdsChange(parseIds(event.currentTarget.value));
+            }}
+            onBlur={() => setDraft(null)}
+        />
+    );
+};
 
 /** What an operator has to have ready before `./run.py deploy` works. */
 const DeployGuide = () => (
@@ -103,12 +134,11 @@ const NodeCard = ({
     onChange: (patch: Partial<Node>) => void;
     onRemove: () => void;
 }) => {
-    const isVpn = node.roles.includes("vpn") || node.roles.includes("router");
+    const hasRouter = runsRouter(node.roles);
     // Exactly one node owns the game server and the database, and a deployment
-    // without it is not a deployment. The first node is that node: it keeps the
-    // control role and cannot be removed. Its name is yours to choose like any
-    // other.
-    const isControl = index === 0;
+    // without it is not a deployment: that node keeps the control role and
+    // cannot be removed. Its name is yours to choose like any other.
+    const isControl = node.roles.includes("control");
 
     return (
         <Card withBorder radius="md" padding="md">
@@ -159,10 +189,14 @@ const NodeCard = ({
                     data={ALL_ROLES.map((role) => ({
                         value: role,
                         label: role,
-                        // Only the first node runs the game server, so the role
-                        // is neither removable here nor available elsewhere.
+                        // Only one node runs the game server, so the role is
+                        // neither removable there nor available elsewhere.
                         disabled: role === "control",
                     }))}
+                    error={
+                        node.roles.length === 0 &&
+                        "Pick at least one: an empty list means every role"
+                    }
                     value={node.roles.filter((role) =>
                         (ALL_ROLES as readonly string[]).includes(role),
                     )}
@@ -192,16 +226,16 @@ const NodeCard = ({
                 {/* Shown when it applies, and also whenever the node carries one
                     anyway (a config written elsewhere): a value that is going to
                     be exported must never be invisible here. */}
-                {(isVpn || node.public_address) && (
+                {(hasRouter || node.public_address) && (
                     <TextInput
                         label="Public address"
                         description={
-                            isVpn
+                            hasRouter
                                 ? "How players reach it, must resolve from the internet"
                                 : "Unused: this node terminates no tunnel. Clear it or give it the vpn role."
                         }
                         placeholder="node2.example.com"
-                        error={!isVpn && node.public_address ? true : undefined}
+                        error={!hasRouter && node.public_address ? true : undefined}
                         value={node.public_address}
                         onChange={(event) =>
                             onChange({ public_address: event.currentTarget.value })
@@ -247,24 +281,42 @@ const NodeCard = ({
                         }
                     />
                 )}
-                <TextInput
+                {(hasRouter || node.wireguard_port) && (
+                    <NumberInput
+                        label="WireGuard port"
+                        description="Only if it cannot use the global one"
+                        placeholder="global"
+                        min={1}
+                        max={65534}
+                        allowDecimal={false}
+                        value={node.wireguard_port ?? ""}
+                        onChange={(value) =>
+                            onChange({ wireguard_port: Number(value) || null })
+                        }
+                    />
+                )}
+                <IdsField
                     label="Pinned tunnels"
                     description="Team ids, empty for automatic"
-                    placeholder="auto"
-                    value={formatIds(node.teams)}
-                    onChange={(event) =>
-                        onChange({ teams: parseIds(event.currentTarget.value) })
-                    }
+                    ids={node.teams}
+                    onIdsChange={(teams) => onChange({ teams })}
                 />
-                <TextInput
+                <IdsField
                     label="Pinned vulnboxes"
                     description="Overrides the line above for the VMs only"
-                    placeholder="auto"
-                    value={formatIds(node.vm_teams)}
-                    onChange={(event) =>
-                        onChange({ vm_teams: parseIds(event.currentTarget.value) })
-                    }
+                    ids={node.vm_teams}
+                    onIdsChange={(vm_teams) => onChange({ vm_teams })}
                 />
+                {!isControl && (
+                    <Switch
+                        label="Shares the control node's machine"
+                        description="Deployed next to it, without ssh"
+                        checked={node.local}
+                        onChange={(event) =>
+                            onChange({ local: event.currentTarget.checked })
+                        }
+                    />
+                )}
             </SimpleGrid>
         </Card>
     );
@@ -384,8 +436,8 @@ export const NodesSection = ({
                                 </Table.Tr>
                             </Table.Thead>
                             <Table.Tbody>
-                                {summary.map(({ node, vpnTeams, vmTeams }) => (
-                                    <Table.Tr key={node.name}>
+                                {summary.map(({ node, vpnTeams, vmTeams }, index) => (
+                                    <Table.Tr key={index}>
                                         <Table.Td>{node.name}</Table.Td>
                                         <Table.Td>
                                             <Group gap={4}>

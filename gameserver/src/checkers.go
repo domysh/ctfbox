@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
-	"math/rand"
+	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"game/db"
@@ -37,36 +41,35 @@ const (
 	GET_FLAG  = "GET_FLAG"
 )
 
-var randSrc *rand.Rand
-var randLock sync.Mutex
-
-func initRand() {
-	randSrc = rand.New(rand.NewSource(time.Now().UnixNano()))
+// randomString draws from crypto/rand on purpose: math/rand only has 2^31
+// distinct seeds, so a team could recover it from its own flags and predict
+// everybody else's.
+func randomString(alphabet string, length int) string {
+	limit := big.NewInt(int64(len(alphabet)))
+	out := make([]byte, length)
+	for i := range out {
+		index, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			log.Panicf("Error reading random data: %v", err)
+		}
+		out[i] = alphabet[index.Int64()]
+	}
+	return string(out)
 }
 
 func genFlag() string {
-	letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	randLock.Lock()
-	defer randLock.Unlock()
-	var flag string
-	for range flagLen - 1 {
-		index := randSrc.Intn(len(letters))
-		flag += string(letters[index])
-	}
-	return flag + "="
+	return randomString("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", flagLen-1) + "="
 }
 
 func randomOffset(window time.Duration) time.Duration {
 	if window <= 0 {
 		return 0
 	}
-	randLock.Lock()
-	defer randLock.Unlock()
-	return time.Duration(randSrc.Int63n(int64(window)))
+	return time.Duration(mathrand.Int64N(int64(window)))
 }
 
 func genCheckFlag(team string, service string, round uint) string {
-	var ctx context.Context = context.Background()
+	ctx := context.Background()
 	for {
 		flag := genFlag()
 		_, err := conn.NewInsert().Model(&db.Flag{
@@ -89,50 +92,67 @@ func genCheckFlag(team string, service string, round uint) string {
 	}
 }
 
+// nextRound is the first round that has not started yet. The loop owns it; the
+// admin panel reads it to change the length of a tick from that round on.
+var nextRound atomic.Int64
+
+// calcRoundStartTime reads the start time and the tick length from one snapshot:
+// the two change together when the length of a tick is edited mid-game.
 func calcRoundStartTime(round uint) time.Time {
-	return gs.StartTime().Add(time.Duration(int64(gs.RoundLen()) * int64(round)))
+	settings := gs.Settings()
+	return settings.startTime().Add(settings.roundLen() * time.Duration(round))
 }
 
-func remainingTimeFromRound(round uint) time.Duration {
-	return time.Until(calcRoundStartTime(round))
+// clockForTick is the start time that keeps the next round where it is now once
+// every tick lasts newLen. Without it the past rounds would be stretched or
+// shrunk too, and the current one would land hours away.
+func clockForTick(settings Settings, newLen time.Duration, next int64) time.Time {
+	return settings.startTime().Add((settings.roundLen() - newLen) * time.Duration(next))
+}
+
+// waitUntil sleeps in slices: the organizers can move the clock (a pause, a
+// different tick length) while we are waiting, and we must notice.
+func waitUntil(moment func() time.Time) {
+	for {
+		left := time.Until(moment())
+		if left <= 0 {
+			return
+		}
+		time.Sleep(min(left, time.Second))
+	}
 }
 
 func waitForRound(round uint) {
-	for {
-		timeToWait := time.Until(calcRoundStartTime(round))
-		if timeToWait <= 0 {
-			return
-		}
-		// Sleep in slices: an admin can move the start time (pause/resume) while
-		// we are waiting and we must notice.
-		if timeToWait > time.Second {
-			timeToWait = time.Second
-		}
-		time.Sleep(timeToWait)
-	}
+	waitUntil(func() time.Time { return calcRoundStartTime(round) })
 }
 
 func waitForGraceTime() {
-	timeToWait := time.Until(gs.StartTime().Add(-gs.GraceDuration()))
-	if timeToWait > 0 {
-		time.Sleep(timeToWait)
-	}
+	waitUntil(func() time.Time { return gs.StartTime().Add(-gs.GraceDuration()) })
 }
 
 // waitWhilePaused blocks while the organizers keep the game paused and shifts
 // the game clock forward by the paused duration on resume, so that the round
 // numbering stays coherent with the wall clock.
+//
+// The moment the pause began is stored: a server restarted during a pause would
+// otherwise count the paused time as rounds that were played.
 func waitWhilePaused() {
-	if !gs.Settings().GamePaused {
-		return
+	pausedAt := settingTime(setPausedAt, nil)
+	if pausedAt == nil {
+		if !gs.Settings().GamePaused {
+			return
+		}
+		now := time.Now()
+		pausedAt = &now
+		writeSetting(setPausedAt, timeToSetting(pausedAt))
 	}
-	pausedAt := time.Now()
 	log.Warningf("Game paused by the organizers")
 	for gs.Settings().GamePaused {
 		time.Sleep(time.Second)
 	}
-	elapsed := time.Since(pausedAt)
+	elapsed := time.Since(*pausedAt)
 	shiftGameClock(elapsed)
+	writeSetting(setPausedAt, "")
 	log.Warningf("Game resumed, clock shifted by %v", elapsed.Truncate(time.Second))
 }
 
@@ -151,17 +171,21 @@ func shiftGameClock(delta time.Duration) {
 	invalidateAllCaches()
 }
 
-// calcSLA returns the ratio of rounds the service was fully up.
+// calcSLA returns the ratio of rounds the service was fully up. The rounds in
+// which it was not checked at all (a service disabled by the organizers) and
+// the ones lost to an error of ours do not count.
 //
 // It takes the database handle explicitly because it is called from inside the
 // transaction that just inserted the status of the current round: using the
 // pool instead would not see that row and the SLA would lag one round behind.
 func calcSLA(dbc bun.IDB, ctx context.Context, team string, service string) (sla float64, totSla uint, upSla uint, err error) {
-	totQuery := dbc.NewSelect().Model((*db.StatusHistory)(nil)).ColumnExpr("count(id)").Where("team = ? and service = ? and put_flag_status != ? and get_flag_status != ? and check_status != ?", team, service, CRITICAL, CRITICAL, CRITICAL)
-	upQuery := dbc.NewSelect().Model((*db.StatusHistory)(nil)).ColumnExpr("count(id)").
-		Where("team = ? and service = ? and put_flag_status = ? and check_status = ? and get_flag_status in (?, ?)",
-			team, service, OK, OK, OK, NOT_CHECKED)
-	if err := dbc.NewSelect().ColumnExpr("(?)", totQuery).ColumnExpr("(?)", upQuery).Scan(ctx, &totSla, &upSla); err != nil {
+	if err := dbc.NewSelect().Model((*db.StatusHistory)(nil)).
+		ColumnExpr("count(*) FILTER (WHERE put_flag_status <> ? AND get_flag_status <> ? AND check_status NOT IN (?, ?))",
+			CRITICAL, CRITICAL, CRITICAL, NOT_CHECKED).
+		ColumnExpr("count(*) FILTER (WHERE put_flag_status = ? AND check_status = ? AND get_flag_status IN (?, ?))",
+			OK, OK, OK, NOT_CHECKED).
+		Where("team = ? AND service = ?", team, service).
+		Scan(ctx, &totSla, &upSla); err != nil {
 		log.Errorf("Error fetching sla status: %v", err)
 		return 0.0, 0, 0, err
 	}
@@ -298,139 +322,204 @@ func runServiceRound(tm teamMapping, service string, currentRound uint, roundDea
 	}
 
 	jobsWg.Wait()
-	waitForRound(currentRound) // only publish the status when the round is over
+	// Only when the round is over, so that the flags submitted until its very
+	// last second are part of the score it publishes.
+	waitForRound(currentRound + 1)
+	storeServiceRound(&statusData)
+}
 
-	err := conn.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewInsert().Model(&statusData).Exec(ctx); err != nil {
-			log.Criticalf("Error inserting sla status %v on %v: %v", tm.IP, service, err)
+// skipServiceRound writes the status row of a service nobody checked. The
+// scoreboard is built out of these rows: without one, a service the organizers
+// turned off would vanish from it together with the points scored on it.
+func skipServiceRound(tm teamMapping, service string, currentRound uint, wg *sync.WaitGroup) {
+	defer wg.Done()
+	seen, err := conn.NewSelect().Model((*db.StatusHistory)(nil)).
+		Where("team = ? AND service = ?", tm.IP, service).Exists(context.Background())
+	if err != nil {
+		log.Errorf("Error looking for the history of %v: %v", service, err)
+		return
+	}
+	if !seen {
+		return // never part of the game: it must not add its initial score
+	}
+
+	const message = "The service is not being checked"
+	now := time.Now()
+	waitForRound(currentRound + 1)
+	storeServiceRound(&db.StatusHistory{
+		Team:           tm.IP,
+		Service:        service,
+		Round:          currentRound,
+		PutFlagStatus:  NOT_CHECKED,
+		PutFlagMessage: message,
+		PutFlagAt:      now,
+		GetFlagStatus:  NOT_CHECKED,
+		GetFlagMessage: message,
+		GetFlagAt:      now,
+		CheckStatus:    NOT_CHECKED,
+		CheckMessage:   message,
+		CheckdAt:       now,
+	})
+}
+
+// storeServiceRound completes a status row with the SLA and the score reached so
+// far and writes it.
+func storeServiceRound(status *db.StatusHistory) {
+	team, service := status.Team, status.Service
+	err := conn.RunInTx(context.Background(), nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewInsert().Model(status).Exec(ctx); err != nil {
+			log.Criticalf("Error inserting sla status %v on %v: %v", team, service, err)
 			return err
 		}
 		var err error
-		if statusData.Sla, statusData.SlaTotTimes, statusData.SlaUpTimes, err = calcSLA(tx, ctx, tm.IP, service); err != nil {
+		if status.Sla, status.SlaTotTimes, status.SlaUpTimes, err = calcSLA(tx, ctx, team, service); err != nil {
 			return err
 		}
 		if err := tx.NewSelect().ColumnExpr("score, offense, defense").Model((*db.ServiceScore)(nil)).
-			Where("team = ? and service = ?", tm.IP, service).
-			Scan(ctx, &statusData.Score, &statusData.OffensePoints, &statusData.DefensePoints); err != nil {
-			log.Criticalf("Error fetching score %v on %v: %v", tm.IP, service, err)
+			Where("team = ? and service = ?", team, service).
+			Scan(ctx, &status.Score, &status.OffensePoints, &status.DefensePoints); err != nil {
+			log.Criticalf("Error fetching score %v on %v: %v", team, service, err)
 			return err
 		}
 		if err := tx.NewSelect().Model((*db.FlagSubmission)(nil)).ColumnExpr("count(*)").
 			Join("JOIN flags flag ON flag.id = submit.flag_id").
-			Where("submit.team = ? and flag.service = ?", tm.IP, service).
-			Scan(ctx, &statusData.StolenFlags); err != nil && err != sql.ErrNoRows {
+			Where("submit.team = ? and flag.service = ?", team, service).
+			Scan(ctx, &status.StolenFlags); err != nil && err != sql.ErrNoRows {
 			log.Errorf("Error fetching stolen flags: %v", err)
 			return err
 		}
 		if err := tx.NewSelect().Model((*db.FlagSubmission)(nil)).ColumnExpr("count(*)").
 			Join("JOIN flags flag ON flag.id = submit.flag_id").
-			Where("flag.team = ? and flag.service = ?", tm.IP, service).
-			Scan(ctx, &statusData.LostFlags); err != nil && err != sql.ErrNoRows {
+			Where("flag.team = ? and flag.service = ?", team, service).
+			Scan(ctx, &status.LostFlags); err != nil && err != sql.ErrNoRows {
 			log.Errorf("Error fetching lost flags: %v", err)
 			return err
 		}
-		if _, err := tx.NewUpdate().Model(&statusData).
-			Where("team = ? and service = ? and round = ?", tm.IP, service, currentRound).
+		if _, err := tx.NewUpdate().Model(status).
+			Where("team = ? and service = ? and round = ?", team, service, status.Round).
 			Exec(ctx); err != nil {
-			log.Criticalf("Error updating sla status %v on %v: %v", tm.IP, service, err)
+			log.Criticalf("Error updating sla status %v on %v: %v", team, service, err)
 			return err
 		}
 		return nil
 	})
 	if err != nil {
-		log.Criticalf("Error storing status %v on %v: %v", tm.IP, service, err)
+		log.Criticalf("Error storing status %v on %v: %v", team, service, err)
 	}
 }
 
+// checkerRoutine plays the game until it ends, and picks it up again if the
+// organizers move the end further away afterwards.
 func checkerRoutine() {
-	var currentRound uint = 0
-
-	if gs.GameEnded() {
-		log.Infof("Game ended")
-		if err := CtfRouteLock(); err != nil {
-			log.Errorf("Error locking routes: %v", err)
+	for {
+		playGame()
+		for gs.GameEnded() {
+			time.Sleep(time.Second)
 		}
-		return
+		log.Warningf("The end of the game was moved, resuming")
 	}
+}
 
-	wasRunning := false
-	isInGrace := false
-
-	if time.Now().After(gs.StartTime()) {
-		log.Infof("Game already started!")
-		if err := CtfRouteUnlock(); err != nil {
-			log.Errorf("Error unlocking routes: %v", err)
+// deleteUnpublishedRounds drops what a round interrupted by a restart left
+// behind: its flags were never verified and its statuses are half written.
+func deleteUnpublishedRounds() {
+	lastRoundExposed := db.GetExposedRound()
+	for _, model := range []interface{}{(*db.Flag)(nil), (*db.StatusHistory)(nil)} {
+		if _, err := conn.NewDelete().Model(model).Where("round > ?", lastRoundExposed).Exec(context.Background()); err != nil {
+			log.Criticalf("Error deleting the data after round %v: %v", lastRoundExposed, err)
 		}
-		wasRunning = true
-		currentRound = uint(time.Since(gs.StartTime()) / gs.RoundLen())
-	} else if time.Now().After(gs.StartTime().Add(-gs.GraceDuration())) {
+	}
+}
+
+// enterGame brings the network to the state the clock asks for and returns the
+// first round to play, once it is time to play it.
+func enterGame() uint {
+	exposed := db.GetExposedRound()
+
+	if exposed < 0 && time.Now().Before(gs.StartTime()) {
+		waitForGraceTime()
 		log.Infof("Game in grace period!")
 		if err := CtfRouteLock(); err != nil {
 			log.Errorf("Error locking routes: %v", err)
-		}
-		isInGrace = true
-	}
-
-	if currentRound > 0 {
-		lastRoundExposed := db.GetExposedRound()
-		// Data after the last exposed round is probably half written.
-		if _, err := conn.NewDelete().Model((*db.Flag)(nil)).Where("round > ?", lastRoundExposed).Exec(context.Background()); err != nil {
-			log.Criticalf("Error deleting flags for round %v: %v", currentRound, err)
-		}
-		if _, err := conn.NewDelete().Model((*db.StatusHistory)(nil)).Where("round > ?", lastRoundExposed).Exec(context.Background()); err != nil {
-			log.Criticalf("Error deleting status for round %v: %v", currentRound, err)
-		}
-		currentRound++
-		waitForRound(currentRound)
-		if !wasRunning {
-			if err := CtfRouteUnlock(); err != nil {
-				log.Errorf("Error unlocking routes: %v", err)
-			}
-		}
-	} else {
-		if !isInGrace {
-			waitForGraceTime()
-			if err := CtfRouteLock(); err != nil {
-				log.Errorf("Error locking routes: %v", err)
-			}
 		}
 		waitForRound(0)
 		if err := CtfRouteUnlock(); err != nil {
 			log.Errorf("Error unlocking routes: %v", err)
 		}
+		return 0
 	}
 
+	log.Infof("Game already started!")
+	if err := CtfRouteUnlock(); err != nil {
+		log.Errorf("Error unlocking routes: %v", err)
+	}
+	waitWhilePaused()
+	deleteUnpublishedRounds()
+
+	round := uint(exposed + 1)
+	if elapsed := time.Since(gs.StartTime()) / gs.RoundLen(); elapsed > 0 {
+		// Whatever is left of the round in progress is too short to be fair.
+		// Round 0 is the exception: a game without a start time begins the
+		// moment the server boots.
+		round = max(round, uint(elapsed)+1)
+	}
+	nextRound.Store(int64(round))
+	waitForRound(round)
+	return round
+}
+
+func playGame() {
+	endGame := func() {
+		log.Infof("Game ended")
+		if err := CtfRouteLock(); err != nil {
+			log.Errorf("Error locking routes: %v", err)
+		}
+	}
+	if gs.GameEnded() {
+		endGame()
+		return
+	}
+
+	currentRound := enterGame()
 	log.Infof("Starting checker loop with round %v", currentRound)
 
 	for {
 		waitWhilePaused()
 
 		if gs.GameEnded() {
-			log.Infof("Game ended")
-			if err := CtfRouteLock(); err != nil {
-				log.Errorf("Error locking routes: %v", err)
-			}
-			break
+			endGame()
+			return
 		}
 
-		applyScheduledFreeze(currentRound)
+		applyScheduledFreeze()
 
+		nextRound.Store(int64(currentRound) + 1)
 		roundDeadline := calcRoundStartTime(currentRound + 1)
 		teams := sortedTeamMappings()
-		services := gs.CheckedServices()
-
-		if len(teams) == 0 || len(services) == 0 {
-			log.Warningf("Nothing to check on round %v (%d teams, %d services)", currentRound, len(teams), len(services))
+		services := gs.Services()
+		checked := 0
+		for _, service := range services {
+			if service.checked() {
+				checked++
+			}
 		}
 
-		log.Infof("Round %v: dispatching %d checks over %d workers (%d slots)",
-			currentRound, len(teams)*len(services), len(registry.List()), registry.Capacity())
+		if len(teams) == 0 || checked == 0 {
+			log.Warningf("Nothing to check on round %v (%d teams, %d services)", currentRound, len(teams), checked)
+		}
+
+		log.Infof("Round %v: checking %d boxes over %d workers (%d slots)",
+			currentRound, len(teams)*checked, len(registry.List()), registry.Capacity())
 
 		var wg sync.WaitGroup
 		wg.Add(len(teams) * len(services))
 		for _, tm := range teams {
 			for _, service := range services {
-				go runServiceRound(tm, service, currentRound, roundDeadline, &wg)
+				if service.checked() {
+					go runServiceRound(tm, service.Name, currentRound, roundDeadline, &wg)
+				} else {
+					go skipServiceRound(tm, service.Name, currentRound, &wg)
+				}
 			}
 		}
 
@@ -446,7 +535,7 @@ func checkerRoutine() {
 
 // applyScheduledFreeze flips the scoreboard into frozen mode when the planned
 // freeze time is reached.
-func applyScheduledFreeze(currentRound uint) {
+func applyScheduledFreeze() {
 	settings := gs.Settings()
 	if settings.ScoreboardFrozen || settings.ScoreboardFreezeAt == nil {
 		return
@@ -454,11 +543,8 @@ func applyScheduledFreeze(currentRound uint) {
 	if time.Now().Before(*settings.ScoreboardFreezeAt) {
 		return
 	}
-	freezeRound := int(currentRound) - 1
-	if freezeRound < 0 {
-		freezeRound = 0
-	}
+	freezeRound := max(db.GetExposedRound(), 0)
 	gs.SetScoreboardFreeze(true, freezeRound)
-	auditLog("system", "scoreboard.freeze", "", "scheduled freeze at round "+itoa(freezeRound))
+	auditLog("system", "scoreboard.freeze", "", "scheduled freeze at round "+strconv.Itoa(freezeRound))
 	log.Warningf("Scoreboard frozen at round %v", freezeRound)
 }

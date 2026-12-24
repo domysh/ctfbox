@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,33 +21,25 @@ type TeamInfo struct {
 	Name  string  `json:"name"`
 	Image string  `json:"image"`
 	Nop   bool    `json:"nop"`
-	Node  string  `json:"node,omitempty"`
 }
 
-// NodeInfo describes one machine of a distributed deployment. A single-machine
-// deployment simply has no nodes declared and everything runs locally.
+// NodeInfo describes one machine of the deployment, as run.py computed it.
 type NodeInfo struct {
-	Name               string   `json:"name"`
-	Roles              []string `json:"roles"`
-	Address            string   `json:"address"`
-	PublicAddress      string   `json:"public_address,omitempty"`
-	SSH                string   `json:"ssh,omitempty"`
-	Path               string   `json:"path,omitempty"`
-	Weight             int      `json:"weight,omitempty"`
-	CheckerConcurrency int      `json:"checker_concurrency,omitempty"`
-	// Teams whose tunnels terminate on this node, and whose vulnbox runs on it.
-	// The two are independent: several VM nodes can hang off one VPN node.
-	Teams   []int `json:"teams,omitempty"`
-	VMTeams []int `json:"vm_teams,omitempty"`
+	Name    string   `json:"name"`
+	Roles   []string `json:"roles"`
+	Address string   `json:"address"`
+	// VMTeams are the teams whose vulnbox runs on this node.
+	VMTeams []int `json:"vm_teams"`
 }
 
 func (n *NodeInfo) HasRole(role string) bool {
-	for _, r := range n.Roles {
-		if r == role {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(n.Roles, role)
+}
+
+// RunsRouter tells whether the node takes part in the game network: `router` is
+// a node that runs one without terminating any team tunnel.
+func (n *NodeInfo) RunsRouter() bool {
+	return n.HasRole("vpn") || n.HasRole("router")
 }
 
 // Config is the raw content of config.json. Everything that can legitimately
@@ -73,6 +67,21 @@ type Config struct {
 }
 
 var conf *Config
+
+// loadTopology fills Nodes with what run.py computed: the `nodes` section of
+// config.json leaves the implicit roles and the team assignment out.
+func (c *Config) loadTopology() error {
+	if raw := os.Getenv("NODES"); raw != "" {
+		c.Nodes = nil
+		if err := json.Unmarshal([]byte(raw), &c.Nodes); err != nil {
+			return err
+		}
+	}
+	if len(c.Nodes) == 0 {
+		c.Nodes = []NodeInfo{{Name: processNode, Roles: []string{"control", "vpn", "vm", "checker"}}}
+	}
+	return nil
+}
 
 // role of this process: "control" runs the whole game server, "worker" only
 // executes checkers for a remote control node.
@@ -127,13 +136,7 @@ func patchConfigFile(patch map[string]interface{}) error {
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return err
 	}
-	for k, v := range patch {
-		if v == nil {
-			data[k] = nil
-			continue
-		}
-		data[k] = v
-	}
+	maps.Copy(data, patch)
 	out, err := json.MarshalIndent(data, "", "    ")
 	if err != nil {
 		return err

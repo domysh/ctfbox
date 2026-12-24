@@ -24,8 +24,8 @@ import (
 	wg0.conf declares and drops the suspended ones again on its own.
 */
 
-// profileAddress checks the address names a real profile before it is written
-// anywhere: player profiles live at 10.80.<team>.<n>, the organizers' at
+// profileAddress normalises the address of a profile and refuses what cannot be
+// one: player profiles live at 10.80.<team>.<n>, the organizers' at
 // 10.80.253.<n>.
 func profileAddress(raw string) (string, bool) {
 	address := strings.TrimSpace(raw)
@@ -43,24 +43,29 @@ func profileAddress(raw string) (string, bool) {
 // adminProfileSubnet is the third octet of the organizers' own profiles.
 const adminProfileSubnet = 253
 
-func teamOfProfile(address string) int {
-	parsed := net.ParseIP(address)
-	if parsed == nil || parsed.To4() == nil {
-		return -1
-	}
-	third := int(parsed.To4()[2])
-	if third == adminProfileSubnet {
-		return -1
-	}
-	return third
-}
-
 type vpnProfileView struct {
 	Address   string `json:"address"`
-	TeamID    int    `json:"team_id"`
+	TeamID    int    `json:"team_id"` // -1 for the organizers
 	Profile   int    `json:"profile"`
 	Suspended bool   `json:"suspended"`
 	Admin     bool   `json:"admin"`
+}
+
+// describeProfile reads the owner of a profile out of its address, which must be
+// one profileAddress accepted.
+func describeProfile(address string, suspended bool) vpnProfileView {
+	octets := net.ParseIP(address).To4()
+	view := vpnProfileView{
+		Address:   address,
+		TeamID:    int(octets[2]),
+		Profile:   int(octets[3]),
+		Suspended: suspended,
+	}
+	if view.TeamID == adminProfileSubnet {
+		view.TeamID = -1
+		view.Admin = true
+	}
+	return view
 }
 
 // handleAdminVPNProfiles lists what is currently suspended. The profiles
@@ -70,18 +75,7 @@ func handleAdminVPNProfiles(w http.ResponseWriter, r *http.Request) {
 	suspended := gs.SuspendedProfiles()
 	out := make([]vpnProfileView, 0, len(suspended))
 	for _, address := range suspended {
-		team := teamOfProfile(address)
-		profile := 0
-		if parsed := net.ParseIP(address); parsed != nil && parsed.To4() != nil {
-			profile = int(parsed.To4()[3])
-		}
-		out = append(out, vpnProfileView{
-			Address:   address,
-			TeamID:    team,
-			Profile:   profile,
-			Suspended: true,
-			Admin:     team < 0,
-		})
+		out = append(out, describeProfile(address, true))
 	}
 	writeJSON(w, map[string]interface{}{"suspended": out})
 }
@@ -110,34 +104,19 @@ func handleAdminSuspendProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The routers pick this up on their next reconcile tick.
 	gs.SetProfileSuspended(address, body.Suspended)
 
-	action := "vpn.resume"
+	profile := describeProfile(address, body.Suspended)
+	action, state := "vpn.resume", "active"
 	if body.Suspended {
-		action = "vpn.suspend"
+		action, state = "vpn.suspend", "suspended"
 	}
-	team := teamOfProfile(address)
-	detail := "team=" + strconv.Itoa(team)
-	if team < 0 {
+	detail := "team=" + strconv.Itoa(profile.TeamID)
+	if profile.Admin {
 		detail = "admin profile"
 	}
 	auditLog(adminActor(r), action, address, detail)
-	log.Noticef("VPN profile %v is now %v", address, map[bool]string{
-		true: "suspended", false: "active"}[body.Suspended])
-
-	// The routers pick this up on their next reconcile tick, but nudging them
-	// now makes the panel feel like it did something.
-	go func() {
-		if err := ctfRouteBroadcast("status"); err != nil {
-			log.Debugf("Could not nudge the routers after a profile change: %v", err)
-		}
-	}()
-
-	writeJSON(w, vpnProfileView{
-		Address:   address,
-		TeamID:    team,
-		Profile:   int(net.ParseIP(address).To4()[3]),
-		Suspended: body.Suspended,
-		Admin:     team < 0,
-	})
+	log.Noticef("VPN profile %v is now %v", address, state)
+	writeJSON(w, profile)
 }

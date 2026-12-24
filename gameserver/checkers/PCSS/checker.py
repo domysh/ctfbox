@@ -1,168 +1,119 @@
 #!/usr/bin/env python3
 
-from pwn import *
-import checklib
+import os
 import random
 import string
-import os
+from contextlib import contextmanager
 
-os.environ["PWNLIB_NOTERM"] = "1"
+os.environ["PWNLIB_NOTERM"] = "1"  # read by pwntools while it is imported
 
+from pwn import context, remote  # noqa: E402
+
+import checklib  # noqa: E402
 
 context.timeout = 5
-context.log_level = "error"
+context.log_level = "critical"  # it logs on stdout, where our own message goes
+
+PORT = 3000
 
 
-port = 3000
-data = checklib.get_data()
-action = data['action']
-team_addr = data['host']
-wait_timeout = 5
+def random_string(length):
+    return "".join(random.choices(string.ascii_letters + string.digits, k=length))
 
-def get_random_string(n, alph=string.ascii_letters+string.digits):
-    return ''.join([random.choice(alph) for _ in range(n)])
+
+@contextmanager
+def step(what: str):
+    """Whatever goes wrong while talking to the service means it is down."""
+    try:
+        yield
+    except Exception as e:
+        checklib.quit(checklib.Status.DOWN, f"Cannot {what}", repr(e))
+
 
 class CatStorage:
-    def __init__(self) -> None:
-        self.loggined = False
-        self.conn = self.remote_conn()
+    def __init__(self):
+        with step("connect"):
+            self.conn = remote(checklib.get_host(), PORT)
 
-    def remote_conn(self) -> remote:
-        try:
-            r = remote(team_addr, port)
-        except Exception as e:
-            checklib.quit(checklib.Status.DOWN, "Cannot connect", str(e))
-        return r
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.conn.close()
+
+    def wait_prompt(self):
+        # pwntools returns nothing, instead of raising, when the time is over.
+        prompt = self.conn.recvuntil(b":")
+        if not prompt:
+            raise TimeoutError("the service stopped answering")
+        return prompt
+
+    def send(self, line: str):
+        self.wait_prompt()
+        self.conn.sendline(line.encode())
 
     def create_db(self) -> tuple[str, str]:
-        if self.conn.connected() == False:
-            checklib.quit(checklib.Status.DOWN, "Dropped connection", str(e))
-        if self.loggined:
-            checklib.quit(checklib.Status.ERROR, "Already loggined")
-        try:
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(b"1")
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            db_name = self.conn.recvline(timeout=wait_timeout).decode().strip()
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            token = self.conn.recvline(timeout=wait_timeout).decode().strip()
-        except Exception as e:
-            checklib.quit(checklib.Status.DOWN, "Cannot create db", str(e))  
-        self.loggined = True
-        return db_name, token 
+        with step("create db"):
+            self.send("1")
+            self.wait_prompt()
+            db_name = self.conn.recvline().decode().strip()
+            self.wait_prompt()
+            token = self.conn.recvline().decode().strip()
+        return db_name, token
 
-    def create_file(self, file_name:str, content:str):
-        if self.loggined == False:
-            checklib.quit(checklib.Status.ERROR, "Not loggined")
-        if self.conn.connected() == False:
-            checklib.quit(checklib.Status.DOWN, "Dropped connection")
-        try:
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(b"2")
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(file_name.encode())
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(content.encode())
-        except Exception as e:
-            checklib.quit(checklib.Status.DOWN, "Cannot create file", str(e))
-    
-    def read_file(self, file_name:str):
-        if self.loggined == False:
-            checklib.quit(checklib.Status.ERROR, "Not loggined")
-        if self.conn.connected() == False:
-            checklib.quit(checklib.Status.DOWN, "Dropped connection")
-        try:
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(b"1")
-            b = self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(file_name.encode())
-            a = self.conn.recvuntil(b":", timeout=wait_timeout)
-            resp = self.conn.recvline(timeout=wait_timeout).decode().strip()
-            resp = self.conn.recvline(timeout=wait_timeout).decode().strip()
-            return resp
-        except Exception as e:
-            checklib.quit(checklib.Status.DOWN, "Cannot read file", str(e))
-    
-    def login(self, token:str):
-        if self.conn.connected() == False:
-            checklib.quit(checklib.Status.DOWN, "Dropped connection")
-        if self.loggined:
-            checklib.quit(checklib.Status.ERROR, "Already loggined")
-        try:
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(b"2")
-            self.conn.recvuntil(b":", timeout=wait_timeout)
-            self.conn.sendline(token.encode())
-            self.loggined = True
-        except Exception as e:
-            checklib.quit(checklib.Status.DOWN, "Cannot login", str(e))
-            
-    def close(self):
-        if self.conn.connected():
-            self.conn.close()
-        self.loggined = False
+    def login(self, token: str):
+        with step("login"):
+            self.send("2")
+            self.send(token)
+
+    def create_file(self, file_name: str, content: str):
+        with step("create file"):
+            self.send("2")
+            self.send(file_name)
+            self.send(content)
+            # The file is there only once the menu is back: closing the
+            # connection before that can kill the service while it writes.
+            self.conn.unrecv(self.wait_prompt())
+
+    def read_file(self, file_name: str) -> str:
+        with step("read file"):
+            self.send("1")
+            self.send(file_name)
+            self.wait_prompt()
+            self.conn.recvline()
+            return self.conn.recvline().decode().strip()
+
 
 def check_sla():
-    cat = CatStorage()
-    _, token = cat.create_db()
-    filename = get_random_string(32)
-    content = get_random_string(32)
-    cat.create_file(filename, content)
-    cat.close()
-    
-    cat = CatStorage()
-    cat.login(token)
-    resp = cat.read_file(filename)
-    if not content in resp:
-        checklib.quit(checklib.Status.DOWN, "Invalid file content")
-    cat.close()
-    checklib.quit(checklib.Status.OK)
+    file_name = random_string(32)
+    content = random_string(32)
+    with CatStorage() as cat:
+        _, token = cat.create_db()
+        cat.create_file(file_name, content)
+
+    with CatStorage() as cat:
+        cat.login(token)
+        if content not in cat.read_file(file_name):
+            checklib.quit(checklib.Status.DOWN, "Invalid file content")
 
 
-def put_flag():
-    flag = data['flag']
-    
-    file_name = get_random_string(random.randint(10, 16))
-    content = flag
-    cat = CatStorage()
-    db_name, token = cat.create_db()
-    cat.create_file(file_name, content)
-    cat.close()
-    
-    checklib.save_flag_data(flag, {"db_name":db_name, "token":token, "file_name":file_name})
-    
-    try:
-        checklib.post_flag_id({ "db_name":db_name, "filename": file_name })
-    except Exception as e:
-        checklib.quit(checklib.Status.ERROR, "Checker error", str(e))
+def put_flag(flag):
+    file_name = random_string(random.randint(10, 16))
+    with CatStorage() as cat:
+        db_name, token = cat.create_db()
+        cat.create_file(file_name, flag)
 
-    checklib.quit(checklib.Status.OK)
+    checklib.save_flag_data(flag, {"db_name": db_name, "token": token, "file_name": file_name})
+    checklib.post_flag_id({"db_name": db_name, "filename": file_name})
 
 
-def get_flag():
-    flag = data['flag']
-    
+def get_flag(flag):
     flag_data = checklib.get_flag_data(flag)
-    
-    cat = CatStorage()
-    cat.login(flag_data["token"])
-    resp = cat.read_file(flag_data["file_name"])
-    cat.close()
-    if not flag in resp:
-        checklib.quit(checklib.Status.DOWN, "Flag not found")
-    else:
-        checklib.quit(checklib.Status.OK)
-
-
-
-def main():
-    if action == checklib.Action.CHECK_SLA.name:
-        check_sla()
-    elif action == checklib.Action.PUT_FLAG.name:
-        put_flag()
-    elif action == checklib.Action.GET_FLAG.name:
-        get_flag()
+    with CatStorage() as cat:
+        cat.login(flag_data["token"])
+        if flag not in cat.read_file(flag_data["file_name"]):
+            checklib.quit(checklib.Status.DOWN, "Flag not found")
 
 
 if __name__ == "__main__":
-    main()
+    checklib.run(check_sla, put_flag, get_flag)

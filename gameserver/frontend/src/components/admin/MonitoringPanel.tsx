@@ -8,14 +8,14 @@ import {
     Text,
     Title,
 } from "@mantine/core";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
     formatBytes,
     useAttackGraph,
     useTraffic,
     useTrafficMatrix,
 } from "../../scripts/admin";
-import { useStatusQuery } from "../../scripts/query";
+import { useTeamName } from "../../scripts/query";
 import { PcapPanel } from "./PcapPanel";
 import { VpnProfilesPanel } from "./VpnProfilesPanel";
 import {
@@ -40,13 +40,7 @@ export const MonitoringPanel = () => {
     const traffic = useTraffic(minutes);
     const matrix = useTrafficMatrix(minutes);
     const attacks = useAttackGraph();
-    const status = useStatusQuery();
-
-    const teamName = useMemo(() => {
-        const map = new Map<number, string>();
-        for (const team of status.data?.teams ?? []) map.set(team.id, team.name);
-        return (id: number) => map.get(id) ?? `Team ${id}`;
-    }, [status.data]);
+    const teamName = useTeamName();
 
     const topEdges = (matrix.data?.edges ?? []).slice(0, 40);
     const topAttacks = [...(attacks.data ?? [])]

@@ -22,11 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TOKEN = os.environ.get("GAMESERVER_TOKEN", "")
 NODE = os.environ.get("NODE_NAME", "main")
 PORT = int(os.environ.get("INCUS_AGENT_PORT", "8091"))
+MAX_BODY = 1 << 16
 CUSTOMIZE = os.environ.get("CUSTOMIZE_SCRIPT", "/customize-vm.py")
 
 # A reset takes minutes and must not be started twice for the same box, so the
 # agent keeps one worker per team and reports what it is doing.
-running: dict[int, str] = {}
+running: set[int] = set()
 lock = threading.Lock()
 
 
@@ -43,15 +44,16 @@ def reset(team_id: int) -> None:
     log(f"resetting the box of team {team_id}")
     proc = subprocess.run(
         [sys.executable, CUSTOMIZE, "reset", str(team_id)],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
     )
     with lock:
-        running.pop(team_id, None)
+        running.discard(team_id)
     if proc.returncode == 0:
         log(f"box of team {team_id} is back to its original state")
     else:
-        log(f"reset of team {team_id} failed: {proc.stderr.strip()[-500:]}")
+        log(f"reset of team {team_id} failed: {proc.stdout.strip()[-1000:]}")
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -80,11 +82,16 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not self.path.startswith("/vm/reset"):
             self._send(404, {"error": "not found"})
             return
-        length = int(self.headers.get("Content-Length", "0") or 0)
         try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= MAX_BODY:
+                raise ValueError("body too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            self._send(400, {"error": "invalid json"})
+            if not isinstance(payload, dict):
+                raise ValueError("not an object")
+        except ValueError as exc:
+            self.close_connection = True  # whatever is left was not read
+            self._send(400, {"error": f"invalid request: {exc}"})
             return
         if not TOKEN or payload.get("token") != TOKEN:
             self._send(401, {"error": "unauthorized"})
@@ -106,7 +113,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             if team_id in running:
                 self._send(409, {"error": f"team {team_id} is already being reset"})
                 return
-            running[team_id] = "running"
+            running.add(team_id)
 
         # The rebuild takes minutes: answer straight away and let the panel
         # follow it, rather than holding an HTTP request open that long.

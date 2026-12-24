@@ -28,8 +28,7 @@ STATUS)
     ctfroute status | tr '\n' ',' ; echo
     ;;
 ENABLE-GAMESERVER-ROUTING)
-    ip route add 10.10.0.1/32 via $(dig +short gameserver A | head -n 1) &> /dev/null
-    echo "OK"
+    ip route replace 10.10.0.1/32 via "$(dig +short gameserver A | head -n 1)" &> /dev/null && echo "OK" || echo "ERR"
     ;;
 *)
     echo "ERR"

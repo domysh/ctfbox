@@ -1,40 +1,23 @@
-import { BrowserRouter as Router, Route, Routes, Navigate} from 'react-router-dom';
-import { UserLogin } from './components/UserLogin';
-import { UserTeams } from './components/UserTeam';
-import { AdminLogin } from './components/AdminLogin';
+import { BrowserRouter as Router, Route, Routes, Navigate } from 'react-router-dom';
+import { AdminLogin, UserLogin } from './components/LoginForm';
+import { UserTeamPage } from './components/UserTeam';
 import { AdminDashboard } from './components/AdminDashboard';
-import { useEffect } from 'react';
-import { useLoginToken } from './scripts/utils';
-import { getIsAdmin } from './scripts/net';
+import { useSession } from './scripts/utils';
 
 function App() {
-
-    const [token] = useLoginToken()
-
-    useEffect(() => {
-        if (!token){
-            if (!["/user", "/admin"].includes(window.location.pathname)){
-                if (getIsAdmin()){
-                    location.href = "/admin";
-                }else{
-                    location.href = "/user";
-                }
-            }
-        }
-    }, [token]);
+    const [session] = useSession();
+    const isAdmin = session?.admin === true;
+    const isUser = session?.admin === false;
+    const home = isAdmin ? "/admin/dashboard" : isUser ? "/user/team" : "/user";
 
     return (
         <Router>
             <Routes>
-                <Route path="/" element={<Navigate to={getIsAdmin()?"/admin":"/user"} replace />} />
-                {/* Rotta per il login utente */}
-                <Route path="/user" element={<UserLogin />} />
-                {/* Rotta per la visualizzazione del team */}
-                <Route path="/user/team" element={<UserTeams />} />
-                {/* Rotta per il login admin */}
-                <Route path="/admin" element={<AdminLogin />} />
-                {/* Rotta per la dashboard dell'admin */}
-                <Route path="/admin/dashboard" element={<AdminDashboard />} />
+                <Route path="/user" element={session ? <Navigate to={home} replace /> : <UserLogin />} />
+                <Route path="/user/team" element={isUser ? <UserTeamPage /> : <Navigate to="/user" replace />} />
+                <Route path="/admin" element={isAdmin ? <Navigate to={home} replace /> : <AdminLogin />} />
+                <Route path="/admin/dashboard" element={isAdmin ? <AdminDashboard /> : <Navigate to="/admin" replace />} />
+                <Route path="*" element={<Navigate to={home} replace />} />
             </Routes>
         </Router>
     );

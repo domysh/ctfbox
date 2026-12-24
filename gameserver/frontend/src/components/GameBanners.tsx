@@ -2,6 +2,7 @@ import { Alert, Badge, Group, Stack, Text } from "@mantine/core";
 import { MdAcUnit, MdCampaign, MdPause } from "react-icons/md";
 import { FaLock, FaSnowflake } from "react-icons/fa6";
 import { useAnnouncementsQuery, useStatusQuery } from "../scripts/query";
+import { SEVERITY_COLORS } from "../scripts/utils";
 
 /**
  * What each network state means to a player. `unlocked` is the normal state of
@@ -16,20 +17,14 @@ const NETWORK_STATES: Record<
         title: "Network frozen",
         color: "red",
         icon: <FaSnowflake size={18} />,
-        body: "The game network is closed: you can reach the scoreboard and the game server, but no vulnbox yet, not even your own.",
+        body: "The game network is closed: you can reach the scoreboard and the game server, but no vulnbox, not even your own.",
     },
     locked: {
         title: "Network locked",
         color: "yellow",
         icon: <FaLock size={16} />,
-        body: "You can reach your own vulnbox to prepare and patch it, but not the other teams. Attacks open when the game starts.",
+        body: "You can reach your own vulnbox, but not the other teams.",
     },
-};
-
-const SEVERITY_COLORS: Record<string, string> = {
-    info: "blue",
-    warning: "yellow",
-    critical: "red",
 };
 
 /** Everything the players must know at a glance: freeze, pause and the
@@ -41,6 +36,10 @@ export const GameBanners = () => {
     const frozen = status.data?.scoreboard_frozen;
     const paused = status.data?.game_paused;
     const items = announcements.data ?? [];
+    // Recomputed every time the status is polled, a few seconds apart.
+    const now = status.dataUpdatedAt;
+    const beforeStart = status.data != null && Date.parse(status.data.start) > now;
+    const ended = status.data?.end != null && Date.parse(status.data.end) <= now;
     const network = NETWORK_STATES[status.data?.network_state ?? ""];
 
     if (!frozen && !paused && !network && items.length === 0) return null;
@@ -54,6 +53,8 @@ export const GameBanners = () => {
                     title={network.title}
                 >
                     {network.body}
+                    {beforeStart && " Attacks open when the game starts."}
+                    {ended && " The game is over."}
                 </Alert>
             )}
             {paused && (

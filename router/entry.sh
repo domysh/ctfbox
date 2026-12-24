@@ -2,8 +2,6 @@
 
 # ----- CONFIGURATION -----
 
-PUID=${PUID:-0}
-PGID=${PGID:-0}
 IFS=',' read -ra TEAM_ID_ARRAY <<< "$TEAM_IDS"
 
 #----- GAMESERVER SCOREBOARD EXPOSE -----
@@ -24,6 +22,8 @@ iptables -A CLUSTER_GUARD -s 10.80.0.0/16 -p tcp --dport 8082 -j DROP
 iptables -A CLUSTER_GUARD -s 10.60.0.0/16 -p tcp --dport 8082 -j DROP
 iptables -A CLUSTER_GUARD -s 10.80.0.0/16 -p tcp --dport 8090 -j DROP
 iptables -A CLUSTER_GUARD -s 10.60.0.0/16 -p tcp --dport 8090 -j DROP
+# This router's own agent is a local port, so it needs the same rule on INPUT.
+iptables -A INPUT -i wg0 -p tcp --dport 8090 -j DROP
 
 #----- ANONYMIZE TRAFFIC AND BASIC RULES -----
 # Traffic arriving from a VPN tunnel and directed at the game infrastructure
@@ -41,7 +41,8 @@ iptables -t nat -A POSTROUTING -s 10.10.0.0/16 -d 10.10.0.0/16 -j RETURN
 iptables -t nat -A POSTROUTING -j MASQUERADE
 iptables -t mangle -A POSTROUTING -j TTL --ttl-set 60 # Reset TTL
 
-#Hooks chain for inserting eventually custom rules (e.g for bans)
+# Hook chain evaluated before everything else: the bans live here, so that they
+# also cut the connections a team already has open.
 iptables -N USER_HOOK_INIT
 iptables -A FORWARD -j USER_HOOK_INIT
 # Set up network rules (if network close policy will be set to DROP)
@@ -49,12 +50,13 @@ iptables -A FORWARD -j USER_HOOK_INIT
 iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 
 # Always allow connection between game infrastructure
-iptables -A FORWARD -s 10.10.0.0/16 -j ACCEPT && iptables -A FORWARD -d 10.10.0.0/16 -j ACCEPT
+iptables -A FORWARD -s 10.10.0.0/16 -j ACCEPT
+iptables -A FORWARD -d 10.10.0.0/16 -j ACCEPT
 
 # ADMINS TEAM IPs can always access the network
 iptables -A FORWARD -s 10.80.253.0/24 -j ACCEPT
 
-#Hooks chain for inserting eventually custom rules (e.g for bans)
+# Hook chain for custom rules evaluated right before the players' ones
 iptables -N USER_HOOK_PRE_PLAYERS
 iptables -A FORWARD -j USER_HOOK_PRE_PLAYERS
 
@@ -71,16 +73,20 @@ for i in "${TEAM_ID_ARRAY[@]}" ; do
 done
 # Other traffic to team members is rejected
 iptables -A FORWARD -d 10.80.0.0/16 -j DROP
-# Trop VPN traffic not allowed by players
+# Neither the players nor the boxes (whose WireGuard profile their teams can
+# edit) may use this router to reach anything outside the game
 iptables -A FORWARD -s 10.80.0.0/16 ! -d 10.60.0.0/16 -j DROP
+iptables -A FORWARD -s 10.60.0.0/16 ! -d 10.60.0.0/16 -j DROP
 
 #Generating wireguard configs
-python3 confgen.py
-# Set permissions for configs
-chown -R $PUID:$PGID /app/configs
+python3 confgen.py || exit 1
+# Give the profiles to whoever runs run.py on this machine
+if [[ -n "$PUID" ]]; then
+    chown -R "$PUID:$PGID" /app/configs
+fi
 # Starting wireguard
 mkdir -p /etc/wireguard
-ln -s /app/configs/wg0.conf /etc/wireguard/wg0.conf
+ln -sf /app/configs/wg0.conf /etc/wireguard/wg0.conf
 wg-quick up wg0
 ip addr add 10.60.253.253/16 dev wg0
 ip addr add 10.80.253.253/16 dev wg0
@@ -88,11 +94,9 @@ ip addr add 10.80.253.253/16 dev wg0
 #----- NETWORK TRIM BANDWIDTH -----
 # Define the traffic control parameters
 if [[ -n "$RATE_NET" ]]; then
-    # Using HTB qdisc to allocate dedicated bandwidth per network
-    tc qdisc add dev wg0 root handle 1: htb default 999 r2q 100
-
-    # Create default class for unclassified traffic
-    tc class add dev wg0 parent 1: classid 1:999 htb rate 1mbit burst 50k
+    # Using HTB qdisc to allocate dedicated bandwidth per network. What matches
+    # no class (the organizers, the remote checkers) is not limited.
+    tc qdisc add dev wg0 root handle 1: htb r2q 100
 
     # Add dedicated classes for each team network
     for i in "${TEAM_ID_ARRAY[@]}" ; do

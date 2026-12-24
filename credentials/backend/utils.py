@@ -1,40 +1,93 @@
+import hmac
 import json
 import os
-from fasteners import InterProcessLock
+import time
+from collections import deque
+from threading import Lock
+
+from flask import request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEBUG = os.getenv("DEBUG", "0").strip() == "1"
 
-DEBUG = os.getenv('DEBUG', "0").strip() == "1"
+# In the container the game files are mounted next to the code; while developing
+# they are the ones of the repository.
+DATA_DIR = os.path.join(BASE_DIR, "../..") if DEBUG else BASE_DIR
 
-CONFIG_DATA_FILE = os.path.join(BASE_DIR, 'config.json' if not DEBUG else '../../config.json')
-
-config_file_lock = InterProcessLock(os.path.join(BASE_DIR, "teams_data.json.lock"))
 
 def load_config_data():
-    with open(CONFIG_DATA_FILE, 'r') as f:
+    with open(os.path.join(DATA_DIR, "config.json")) as f:
         return json.load(f)
-        
-def wireguard_path(team_id, profile_id):
-    if DEBUG:
-        return os.path.join(BASE_DIR, f'../../router/conf{team_id}/peer{profile_id}/peer{profile_id}.conf')
-    else:
-        return os.path.join(BASE_DIR, f'router/configs/team{team_id}/team{team_id}-{profile_id}.conf')
 
-def load_pins_info():
-    teams_info = {}
-    for team in load_config_data()['teams']:
-        if team['nop']:
+
+def wireguard_path(team_id, file_name):
+    return os.path.join(DATA_DIR, "router/configs", f"team{team_id}", file_name)
+
+
+def load_pins():
+    """Every pin of the game, as written by the router next to the profiles."""
+    pins = []
+    for team in load_config_data()["teams"]:
+        if team["nop"]:
             continue
         try:
-            with open(wireguard_pins_path(team['id']), 'r') as f:
-                pins = json.load(f)
+            with open(wireguard_path(team["id"], "pins.json")) as f:
+                pins += json.load(f)
         except FileNotFoundError:
-            continue
-        teams_info[team['id']] = pins
-    return teams_info
+            continue  # its profiles are not generated yet
+    return pins
 
-def wireguard_pins_path(team_id):
-    if DEBUG:
-        return os.path.join(BASE_DIR, f'../../router/conf{team_id}/pins.json')
-    else:
-        return os.path.join(BASE_DIR, f'router/configs/team{team_id}/pins.json')
+
+def same_secret(given, expected):
+    # "replace" because JSON can carry strings that UTF-8 cannot.
+    return bool(expected) and hmac.compare_digest(
+        str(given).encode(errors="replace"), str(expected).encode()
+    )
+
+
+def json_field(name):
+    data = request.get_json(silent=True)
+    return data.get(name) if isinstance(data, dict) else None
+
+
+class FailureLimit:
+    """Stops who keeps guessing: a pin is only six digits long.
+
+    Clients are told apart by the address our reverse proxy adds at the end of
+    X-Forwarded-For. Without a proxy anybody can invent that header, so there is
+    also a larger limit on the address the connection really comes from.
+
+    The failures live in memory: the service must run in a single process.
+    """
+
+    SECONDS = 300
+    PER_CLIENT = 30
+    PER_CONNECTION_ADDRESS = 300
+
+    def __init__(self):
+        self.failed = deque()  # (when, connection address, client)
+        self.lock = Lock()
+
+    def attempt(self, check):
+        """The result of `check`, or None when this client has to wait."""
+        address = request.remote_addr
+        client = request.headers.get("X-Forwarded-For", "").split(",")[-1].strip() or address
+        # One at a time: requests sent together would all pass the count.
+        with self.lock:
+            now = time.monotonic()
+            while self.failed and self.failed[0][0] <= now - self.SECONDS:
+                self.failed.popleft()
+            same_address = [who for _, where, who in self.failed if where == address]
+            if (
+                same_address.count(client) >= self.PER_CLIENT
+                or len(same_address) >= self.PER_CONNECTION_ADDRESS
+            ):
+                return None
+            result = check()
+            if not result:
+                self.failed.append((now, address, client))
+            return result
+
+
+pin_limit = FailureLimit()
+TOO_MANY_ATTEMPTS = {"msg": "Too many failed attempts, try again in a few minutes"}, 429

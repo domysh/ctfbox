@@ -1,79 +1,54 @@
 import { useState, useEffect } from 'react';
 import { downloadConfig, fetchUserTeam, UserTeam } from '../scripts/net';
-import { ActionIcon, Alert, Box, Button, Container, CopyButton, Paper, Space, Table, TableData, Text, Title, Tooltip } from '@mantine/core';
+import { ActionIcon, Alert, Box, Button, CopyButton, Table, Text, Tooltip } from '@mantine/core';
 import { FaRegCopy } from "react-icons/fa";
 import { FaCheck } from "react-icons/fa6";
-import { useLoginToken } from '../scripts/utils';
-import { IoLogOut } from "react-icons/io5";
+import { useApi } from '../scripts/utils';
+import { Panel } from './Panel';
 
-export const UserTeams = () => {
-    const [team, setTeam] = useState<UserTeam|null>(null);
-    const [message, setMessage] = useState({
-        message: '',
-        error: false,
-    });
+export const UserTeamPage = () => {
+    const { token, error, setError, onError } = useApi();
+    const [team, setTeam] = useState<UserTeam | null>(null);
+    const [downloaded, setDownloaded] = useState(false);
 
     useEffect(() => {
-        fetchUserTeam()
-            .then(data => setTeam(data))
-            .catch(error => setMessage(error));
-    }, []);
-
-    const handleDownload = () => {
-        setMessage({
-            message: '',
-            error: false,
-        });
-        downloadConfig(`team${team?.id}-${team?.profile}.conf`).then(() => {
-            setMessage({
-                message:'Configuration downloaded',
-                error: false,
-            })
-        }).catch(err => {
-            setMessage({
-                message: err,
-                error: true,
-            });
-        });
-    };
-    const [_, setToken] = useLoginToken()
+        fetchUserTeam(token).then(setTeam).catch(onError);
+    }, [token, onError]);
 
     if (!team) {
-        return <Box>Loading...</Box>;
+        return <Panel title="Team Info" error={error}>{!error && "Loading..."}</Panel>;
     }
 
-    const tableData: TableData = {
-        head: ['Team ID', 'Profile No.', 'Server IP'],
-        body: [
-            [team.id, team.profile, `10.60.${team.id}.1`]
-        ],
-      };
+    const handleDownload = () => {
+        setError('');
+        setDownloaded(false);
+        downloadConfig(token, `team${team.id}-${team.profile}.conf`)
+            .then(() => setDownloaded(true))
+            .catch(onError);
+    };
 
-    return <Container size="sm" className='center-flex' style={{flex: 1}}>
-        <Paper bg="dark" p={30} radius={10} style={{ flex: 1 }}>
-            <Box className='center-flex'>
-                <Title order={1}>Team Info - {team.team_name}</Title>
-                <Box style={{flex: 1}} />
-                <ActionIcon color='red' variant='light' onClick={() => setToken(null)} size="lg"><IoLogOut size={20} /></ActionIcon>
-            </Box>
-            <Table data={tableData} my={15} />
-            <Box my={15} display="flex">
-                <Text><strong>Token (and VM password): </strong>{team.token}</Text>
-                <CopyButton value={team.token} timeout={2000}>
+    return <Panel title={`Team Info - ${team.team_name}`} error={error}>
+        <Table my={15} data={{
+            head: ['Team ID', 'Profile No.', 'Server IP'],
+            body: [[team.id, team.profile, `10.60.${team.id}.1`]],
+        }} />
+        <Box my={15} display="flex">
+            <Text><strong>Token: </strong>{team.token}</Text>
+            <CopyButton value={team.token} timeout={2000}>
                 {({ copied, copy }) => (
                     <Tooltip label={copied ? 'Copied' : 'Copy'} withArrow position="right">
-                    <ActionIcon color={copied ? 'teal' : 'gray'} variant="subtle" onClick={copy}>
-                        {copied ? <FaCheck /> : <FaRegCopy /> }
-                    </ActionIcon>
+                        <ActionIcon color={copied ? 'teal' : 'gray'} variant="subtle" aria-label="Copy the token" onClick={copy}>
+                            {copied ? <FaCheck /> : <FaRegCopy />}
+                        </ActionIcon>
                     </Tooltip>
                 )}
-                </CopyButton>
-            </Box>
-            <Space h="md" />
-            <Button onClick={handleDownload}>Download Configuration</Button>
-            <Space h="md" />
-            {message.message && <Alert color={message.error ? 'red' : 'teal'}>{message.message}</Alert>}
-        </Paper>
-    </Container>
+            </CopyButton>
+        </Box>
+        <Text size="sm" c="dimmed">
+            It is also the root password of your VM, unless the organizers changed the token during the game:
+            in that case the VM keeps the old one until it is reset.
+        </Text>
+        <Button mt="md" onClick={handleDownload}>Download Configuration</Button>
+        {downloaded && <Alert color='teal' mt="md">Configuration downloaded</Alert>}
+    </Panel>
 }
-

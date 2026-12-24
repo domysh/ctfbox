@@ -19,13 +19,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import random
 import secrets
 import shutil
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -181,10 +179,6 @@ def prepare_checkers() -> None:
         os.path.join(ROOT, "gameserver/checkers/checklib.py"),
         os.path.join(HERE, "checkers/checklib.py"),
     )
-    shutil.copyfile(
-        os.path.join(ROOT, "gameserver/checkers/requirements.txt"),
-        os.path.join(HERE, "checkers/requirements.txt"),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +272,7 @@ def wait_for(url: str, what: str, timeout: int = 240) -> bool:
             with urllib.request.urlopen(url, timeout=5) as response:
                 if response.status == 200:
                     return True
-        except (urllib.error.URLError, OSError):
+        except OSError:
             pass
         time.sleep(3)
     puts(f"Timed out waiting for {what}", "31m")
@@ -292,12 +286,20 @@ def cmd_up(args) -> None:
             f"{CONFIG_FILE} and will not touch it, but a real deployment may be running.",
             "33m",
         )
-    config = build_config(args.teams, args.tick)
-    with open(os.path.join(ROOT, CONFIG_FILE), "w") as handle:
-        json.dump(config, handle, indent=4)
+    config_path = os.path.join(ROOT, CONFIG_FILE)
+    if os.path.exists(config_path):
+        # The database remembers the tokens it was created with: new ones would
+        # lock every bot out of the game that is about to resume.
+        puts("Resuming the last simulation, 'down --clean' starts a new one", "33m")
+        with open(config_path) as handle:
+            config = json.load(handle)
+    else:
+        config = build_config(args.teams, args.tick)
+        with open(config_path, "w") as handle:
+            json.dump(config, handle, indent=4)
     prepare_checkers()
 
-    puts(f"Simulating {args.teams} teams over {len(NODES)} nodes", "36m", bold=True)
+    puts(f"Simulating {len(config['teams']) - 1} teams over {len(NODES)} nodes", "36m", bold=True)
     ctfbox("node list")
     ctfbox("deploy")
 
@@ -311,18 +313,25 @@ def cmd_up(args) -> None:
     puts("", "37m")
     puts("The game is running.", "32m", bold=True)
     puts(f"  scoreboard   http://{SCOREBOARD_PORT}/scoreboard")
-    puts(f"  admin panel  http://{SCOREBOARD_PORT}/admin  (needs an admin VPN profile:")
-    puts(f"               {CONFIGS_DIR}/admins/admin-1.conf)")
-    puts(f"  teams        ./simulation/simulate.py logs player1")
-    puts(f"  stop         ./simulation/simulate.py down")
+    puts("  admin panel  http://10.10.0.1/admin once connected with the admin VPN profile")
+    puts(f"               {CONFIGS_DIR}/admins/admin-1.conf")
+    puts("  teams        ./simulation/simulate.py logs player1")
+    puts("  stop         ./simulation/simulate.py down")
 
 
 def cmd_down(args) -> None:
+    # Whatever fails, try to stop the rest too, but do not call it a success.
+    failed = False
     if os.path.exists(os.path.join(ROOT, TEAMS_COMPOSE)):
-        compose("down --remove-orphans", check=False)
-    ctfbox("node down all", check=False)
+        failed |= compose("down --remove-orphans", check=False) != 0
+    if os.path.exists(os.path.join(ROOT, CONFIG_FILE)):
+        failed |= ctfbox("node down all", check=False) != 0
+    if failed:
+        puts("Something is still running, see the errors above", "31m")
+        sys.exit(1)
     if args.clean:
-        ctfbox("clear", check=False)
+        # The config goes last: the database only knows the tokens written in it.
+        ctfbox("clear")
         for path in (CONFIG_FILE, TEAMS_COMPOSE):
             try:
                 os.remove(os.path.join(ROOT, path))
@@ -337,7 +346,7 @@ def cmd_status(args) -> None:
             status = json.loads(r.read())
         with urllib.request.urlopen(f"http://{SCOREBOARD_PORT}/api/scoreboard", timeout=5) as r:
             board = json.loads(r.read())
-    except (urllib.error.URLError, OSError) as exc:
+    except OSError as exc:
         puts(f"The game server is not answering: {exc}", "31m")
         return
 

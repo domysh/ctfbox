@@ -17,7 +17,7 @@ import {
     Title,
     Tooltip,
 } from "@mantine/core";
-import { ReactNode, useEffect } from "react";
+import { ReactNode } from "react";
 import { FaCheck, FaCopy, FaFlag } from "react-icons/fa6";
 import { FaHandshake } from "react-icons/fa";
 import { GiCrosshair } from "react-icons/gi";
@@ -28,7 +28,7 @@ import { RiRadarLine } from "react-icons/ri";
 import { TbNetwork } from "react-icons/tb";
 import { useStatusQuery } from "../scripts/query";
 import { secondDurationToString } from "../scripts/time";
-import { useGlobalState } from "../scripts/utils";
+import { usePageLoading } from "../scripts/utils";
 
 /** One rule chapter: an anchor the table of contents can jump to, a heading
  *  that says what it is about, and the text itself. */
@@ -148,19 +148,11 @@ const TableOfContents = () => (
 
 export const RulesContent = () => {
     const config = useStatusQuery();
-    const nopTeam = config.data?.teams.find((team) => team.nop);
-    const setLoading = useGlobalState((state) => state.setLoading);
-
-    useEffect(() => {
-        if (config.isFetching && !config.isSuccess) {
-            setLoading(true);
-        } else {
-            setLoading(false);
-        }
-    }, [config.isFetching, setLoading]);
-
-    if (!config.isSuccess) return null;
     const data = config.data;
+    usePageLoading(!data && !config.isError);
+
+    if (!data) return config.isError ? <Text>Error loading the rules. Please try again.</Text> : null;
+    const nopTeam = data.teams.find((team) => team.nop);
 
     return (
         <Flex maw={1500} mx="auto" mt="md" gap="xl" align="flex-start">
@@ -380,7 +372,8 @@ for flag in lost_flags[team][service]:
   score[team][service] -= defense_points[flag]`}</Snippet>
                     <Text mt="md">
                         The final team score is the sum of the per service
-                        scores, each multiplied by that service's SLA.
+                        scores, each multiplied by that service's SLA and by its
+                        weight, which is 1 unless the scoreboard says otherwise.
                     </Text>
                     <Snippet>{`total_score[team] = 0
 
@@ -390,7 +383,7 @@ for service in services:
   # Limit scores to 0
   score[team][service] = max(0, score[team][service])
   # Add service score
-  total_score[team] += score[team][service] * sla[team][service]`}</Snippet>
+  total_score[team] += score[team][service] * sla[team][service] * weight[service]`}</Snippet>
                     <List mt="lg" spacing="xs">
                         <List.Item>
                             The SLA is not added to the score, it multiplies it.
@@ -500,7 +493,7 @@ print(requests.put('http://10.10.0.1:8080/flags', headers={
                     <Snippet>{`{
     "msg": f"[{flag}] {message}",
     "flag": flag,
-    "status": "ACCEPTED"/"DENIED"/"RESUBMIT"/"ERROR"
+    "status": "ACCEPTED"/"DENIED"/"ERROR"
 }`}</Snippet>
                     <Text mt="md">Where the message is one of:</Text>
                     <Group gap="xs" mt="xs">
@@ -510,7 +503,9 @@ print(requests.put('http://10.10.0.1:8080/flags', headers={
                             ["Denied: flag from nop team", "gray"],
                             ["Denied: flag is your own", "orange"],
                             ["Denied: flag too old", "grape"],
-                            ["Denied: flag already claimed", "yellow"],
+                            ["Denied: flag already submitted", "yellow"],
+                            ["Denied: flag from a banned team", "dark"],
+                            ["Error: notify the organizers and retry later", "pink"],
                         ].map(([label, color]) => (
                             <Badge key={label} variant="light" color={color}>
                                 {label}
@@ -518,9 +513,12 @@ print(requests.put('http://10.10.0.1:8080/flags', headers={
                         ))}
                     </Group>
                     <Text mt="md">
-                        A status code other than 200 means the request was
-                        malformed, the team token was not valid or the game has
-                        ended; the body always says which.
+                        A status code other than 200 means that no flag was read,
+                        and the body says why as plain text: the request was
+                        malformed (<Code>400</Code>), the team token was not
+                        valid (<Code>401</Code>), you are submitting too often (
+                        <Code>429</Code>), or the game is not running (
+                        <Code>503</Code>).
                     </Text>
                     <Text mt="md">
                         Flags expire after {data.flag_expire_ticks} rounds, so
@@ -530,10 +528,9 @@ print(requests.put('http://10.10.0.1:8080/flags', headers={
                                 data.roundTime * data.flag_expire_ticks,
                             )}
                         </b>{" "}
-                        to steal a flag and submit it. Over the same window the
-                        checker tries to retrieve one of the last{" "}
-                        {data.flag_expire_ticks} flags from your service to
-                        decide whether it is still working.
+                        to steal a flag and submit it. For as long as a flag is
+                        valid the checker also looks for it in your service every
+                        round: lose it, and the service counts as down.
                     </Text>
                 </Section>
 

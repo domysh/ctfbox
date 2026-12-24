@@ -1,39 +1,34 @@
-from flask import Blueprint, request, jsonify
-from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity
-from utils import load_config_data, load_pins_info
-import time
+from flask import Blueprint, jsonify
+from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
 
-admin_blueprint = Blueprint('admin', __name__)
+from utils import json_field, load_config_data, load_pins, same_secret
 
-pin_digits = 6
+admin_blueprint = Blueprint("admin", __name__)
 
-@admin_blueprint.route('/login', methods=['POST'])
+
+@admin_blueprint.route("/login", methods=["POST"])
 def admin_login():
-    time.sleep(0.3) # Avoid brute force attacks
-    data = request.get_json()
-    token = data.get('token')
+    # No limit on the attempts here: this secret is too long to be guessed.
+    if not same_secret(json_field("token"), load_config_data()["gameserver_token"]):
+        return {"msg": "Invalid credentials"}, 401
+    return {"access_token": create_access_token(identity="admin")}
 
-    if token == load_config_data()['gameserver_token']:
-        access_token = create_access_token(identity="admin")
-        return jsonify(access_token=access_token), 200
-    return jsonify({"msg": "Invalid credentials"}), 401
 
-@admin_blueprint.route('/teams', methods=['GET'])
+@admin_blueprint.route("/teams", methods=["GET"])
 @jwt_required()
 def get_teams():
     if get_jwt_identity() != "admin":
-        return jsonify({"msg": "Forbidden: Admin access required"}), 403
-    
-    teams_data = load_config_data()
-    pins_info = load_pins_info()
+        return {"msg": "Forbidden: Admin access required"}, 403
 
-    return jsonify([{
-        "id": team['id'],
-        "name": team['name'],
-        "pins": [{
-            "pin": ele['pin'],
-            "profile": ele['profile_id'],
-        } for ele in pins_info.get(team['id'], [])],
-        "token":team['token'],
-        "nop":team['nop'],
-    } for team in teams_data['teams'] if not team['nop']]), 200
+    pins = load_pins()
+    return jsonify([
+        {
+            "id": team["id"],
+            "name": team["name"],
+            "pins": [
+                {"pin": pin["pin"], "profile": pin["profile_id"]}
+                for pin in pins if pin["team_id"] == team["id"]
+            ],
+        }
+        for team in load_config_data()["teams"] if not team["nop"]
+    ])

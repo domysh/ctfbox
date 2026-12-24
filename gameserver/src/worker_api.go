@@ -1,11 +1,11 @@
 package main
 
 import (
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -42,6 +42,11 @@ type workerEntry struct {
 	lastSeen  time.Time
 }
 
+// alive is always true for the embedded worker: it is this very process.
+func (e *workerEntry) alive() bool {
+	return e.reg.Embedded || time.Since(e.lastSeen) < workerStaleAfter
+}
+
 type WorkerRegistry struct {
 	mu      sync.RWMutex
 	workers map[string]*workerEntry
@@ -57,7 +62,7 @@ func (r *WorkerRegistry) Register(reg *WorkerRegistration) string {
 	defer r.mu.Unlock()
 	if reg.ID == "" {
 		r.counter++
-		reg.ID = "w" + time.Now().Format("150405") + "-" + itoa(r.counter)
+		reg.ID = "w" + time.Now().Format("150405") + "-" + strconv.Itoa(r.counter)
 	}
 	// A worker that restarts says hello with a fresh id; without this the
 	// panel would slowly fill up with the ghosts of its previous lives.
@@ -74,18 +79,6 @@ func (r *WorkerRegistry) Register(reg *WorkerRegistration) string {
 	entry.reg = *reg
 	entry.lastSeen = time.Now()
 	return reg.ID
-}
-
-func itoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	digits := ""
-	for v > 0 {
-		digits = string(rune('0'+v%10)) + digits
-		v /= 10
-	}
-	return digits
 }
 
 func (r *WorkerRegistry) SetRunning(id string, running int) {
@@ -122,10 +115,17 @@ func (r *WorkerRegistry) Touch(id string) bool {
 	return true
 }
 
-func (r *WorkerRegistry) Remove(id string) {
+// Remove forgets a remote worker. The embedded one cannot go anywhere: dropping
+// it would only hide it, since it never says hello again.
+func (r *WorkerRegistry) Remove(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	entry, ok := r.workers[id]
+	if !ok || entry.reg.Embedded {
+		return false
+	}
 	delete(r.workers, id)
+	return true
 }
 
 func (r *WorkerRegistry) List() []WorkerView {
@@ -133,14 +133,18 @@ func (r *WorkerRegistry) List() []WorkerView {
 	defer r.mu.RUnlock()
 	out := make([]WorkerView, 0, len(r.workers))
 	for _, entry := range r.workers {
-		out = append(out, WorkerView{
+		view := WorkerView{
 			WorkerRegistration: entry.reg,
 			Running:            entry.running,
 			Completed:          entry.completed,
 			Failed:             entry.failed,
 			LastSeen:           entry.lastSeen,
-			Alive:              time.Since(entry.lastSeen) < workerStaleAfter,
-		})
+			Alive:              entry.alive(),
+		}
+		if entry.reg.Embedded {
+			view.LastSeen = time.Now()
+		}
+		out = append(out, view)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -163,7 +167,7 @@ func (r *WorkerRegistry) LiveNames() map[string]bool {
 	defer r.mu.RUnlock()
 	out := make(map[string]bool, len(r.workers))
 	for _, entry := range r.workers {
-		if time.Since(entry.lastSeen) < workerStaleAfter {
+		if entry.alive() {
 			out[entry.reg.Name] = true
 		}
 	}
@@ -176,54 +180,21 @@ func (r *WorkerRegistry) Capacity() int {
 	defer r.mu.RUnlock()
 	total := 0
 	for _, entry := range r.workers {
-		if time.Since(entry.lastSeen) < workerStaleAfter {
+		if entry.alive() {
 			total += entry.reg.Capacity
 		}
 	}
 	return total
 }
 
-func (r *WorkerRegistry) persist() {
-	views := r.List()
-	conn := db.ConnectDB()
-	ctx := context.Background()
-	for _, v := range views {
-		row := &db.WorkerNode{
-			ID:        v.ID,
-			Name:      v.Name,
-			Address:   v.Address,
-			Capacity:  v.Capacity,
-			Embedded:  v.Embedded,
-			Enabled:   true,
-			Running:   v.Running,
-			Completed: v.Completed,
-			Failed:    v.Failed,
-			Version:   v.Version,
-			FirstSeen: time.Now(),
-			LastSeen:  v.LastSeen,
-		}
-		if _, err := conn.NewInsert().Model(row).
-			On("CONFLICT (id) DO UPDATE").
-			Set("name = EXCLUDED.name, address = EXCLUDED.address, capacity = EXCLUDED.capacity, running = EXCLUDED.running, completed = EXCLUDED.completed, failed = EXCLUDED.failed, last_seen = EXCLUDED.last_seen").
-			Exec(ctx); err != nil {
-			log.Debugf("Error persisting worker %v: %v", v.ID, err)
-		}
-		// A worker that restarted left a row behind under its old id. Same
-		// node, same name: drop the ghost rather than let the table grow one
-		// entry per restart.
-		if _, err := conn.NewDelete().Model((*db.WorkerNode)(nil)).
-			Where("name = ? and id <> ?", v.Name, v.ID).Exec(ctx); err != nil {
-			log.Debugf("Error pruning stale workers named %v: %v", v.Name, err)
-		}
-	}
-}
-
 // ----------------------------------------------------------------------------
 // cluster HTTP API (internal, never exposed to players)
 // ----------------------------------------------------------------------------
 
+// validClusterToken fails closed: without a token in config.json nobody gets in,
+// rather than everybody.
 func validClusterToken(token string) bool {
-	return subtle.ConstantTimeCompare([]byte(token), []byte(conf.Token)) == 1
+	return conf.Token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(conf.Token)) == 1
 }
 
 func handleWorkerHello(w http.ResponseWriter, r *http.Request) {
@@ -235,17 +206,21 @@ func handleWorkerHello(w http.ResponseWriter, r *http.Request) {
 	if req.Capacity <= 0 {
 		req.Capacity = 1
 	}
+	address := r.RemoteAddr
+	if ip := peerIP(r); ip != nil {
+		address = ip.String()
+	}
 	reg := &WorkerRegistration{
 		Name:     req.Name,
-		Address:  clientIP(r),
+		Address:  address,
 		Capacity: req.Capacity,
 		Version:  req.Version,
 	}
 	id := registry.Register(reg)
 	log.Infof("Checker worker %v (%v) joined with %d slots", reg.Name, id, reg.Capacity)
-	auditLog("cluster", "worker.join", reg.Name, "capacity="+itoa(reg.Capacity))
+	auditLog("cluster", "worker.join", reg.Name, "capacity="+strconv.Itoa(reg.Capacity))
 
-	writeJSON(w, workerHelloResponse{WorkerID: id, Round: db.GetExposedRound()})
+	writeJSON(w, workerHelloResponse{WorkerID: id})
 }
 
 func handleWorkerClaim(w http.ResponseWriter, r *http.Request) {
@@ -259,14 +234,7 @@ func handleWorkerClaim(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unknown worker", http.StatusGone)
 		return
 	}
-	max := req.Max
-	if max <= 0 {
-		max = 1
-	}
-	if max > 64 {
-		max = 64
-	}
-	jobs := dispatcher.Claim(req.WorkerID, max, 15*time.Second)
+	jobs := dispatcher.Claim(r.Context(), req.WorkerID, min(max(req.Max, 1), 64), 15*time.Second)
 	writeJSON(w, jobs)
 }
 
@@ -287,13 +255,6 @@ func handleWorkerResult(w http.ResponseWriter, r *http.Request) {
 		registry.Completed(req.WorkerID, res.Status)
 	}
 	w.WriteHeader(http.StatusOK)
-}
-
-func clientIP(r *http.Request) string {
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		return forwarded
-	}
-	return r.RemoteAddr
 }
 
 func writeJSON(w http.ResponseWriter, payload interface{}) {
@@ -322,14 +283,6 @@ func serveClusterAPI() {
 			"queue":    dispatcher.Stats(),
 		})
 	}).Methods("GET")
-
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			registry.persist()
-		}
-	}()
 
 	log.Noticef("Starting cluster API on :8082")
 	srv := &http.Server{

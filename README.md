@@ -24,7 +24,7 @@ git clone https://github.com/domysh/CTFBox
 cd CTFBox
 ```
 
-For running CTFBox, you need docker and have correctly installed.
+To run CTFBox you need Docker with the compose plugin, and Python 3.10 or newer.
 The default option to run the VMs is using incus (LXD), you don't need to install it, because it will be managed by a CTFBox container that provides an isolated instance.
 
 Now you can run CTFBox using the following command:
@@ -34,33 +34,22 @@ Now you can run CTFBox using the following command:
 ```
 
 You can configure CTFBox from the terminal, or with the web config editor at
-[ctfbox.domy.sh/editor](https://ctfbox.domy.sh/editor).It
+[ctfbox.domy.sh/editor](https://ctfbox.domy.sh/editor). It
 knows about every option below, including the distributed topology, and shows a
 live preview of how the teams will be spread over the nodes.
 
 NOTE: You can use privileged mode instead of incus, but this is not recommended if the VMs are given to untrusted users. The privileged mode gives access to host functionality to the VMs, and container escape is possible.
 
 
-To connect to the VMs, you need to use one of the wireguard configurations in the wireguard folder.
+To connect to the VMs, use one of the WireGuard profiles in `router/configs/team<team_id>/`, or open a shell directly with `./run.py vmshell <team_id>`.
 
-Instead you can run `python3 run.py compose exec team<team_id> bash` to connect to the VMs.
-
-To manage the game network run:
-
-```bash 
-./run.py compose exec router ctfroute freeze|lock|unlock
-./run.py compose exec router ctfroute ban|unban <team_id>
-./run.py compose exec router ctfroute status
-```
-
-(The admin panel does all of this on every router at once, which is what you
-want on a distributed deployment.)
-
-This will be automatically handled by the game server based on the configuration given (start_time, end_time, grace_time customizable from the ctfbox json). For special cases, you can use this command.
+The game network goes through three states, driven by the game server from `start_time`, `end_time` and `grace_time`:
 
 - freeze: freeze the network, no one can connect to the VMs (but only to the gameserver)
 - lock: the network is frozen, but now every team can access to their own VM
 - unlock: the network is unlocked, every team can access to every VM
+
+To override it, or to ban a team, use the control room (see [Admin panel](#admin-panel)): it reaches every router and remembers the choice. `./run.py compose exec router ctfroute status` shows what one router is doing; its other subcommands (`freeze`, `lock`, `unlock`, `ban`, `unban`) change that router only, and only until it converges again on the state of the game server, a few seconds later.
 
 Workflow:
 - now() < start_time - grace_time: the network is frozen
@@ -92,8 +81,9 @@ Before run the competition, you can customize additional settings in the `config
 - `wireguard_profiles`: The number of WireGuard profiles to be created for each team.
 - `max_vm_cpus`: The maximum number of CPUs allocated to each VM.
 - `max_vm_mem`: The maximum amount of memory allocated to each VM.
-- `max_disk_size`: The maximum disk size for each VM (e.g., "30G"). (enable_disk_limit must be true, otherwise it has no effect)
-- `enable_disk_limit`: Enable disk size limitations for VMs (requires XFS filesystem).
+- `max_disk_size`: The maximum disk size for each VM (e.g., "30G"). `null` means no limit in `privileged` mode, where setting it requires an XFS filesystem, and "30G" with Incus.
+
+  With Incus these three are applied when a box is built: `./run.py resetvm <team_id>` rebuilds one with the new values.
 - `gameserver_token`: The token used for the game server. (It's also the password login for the credential server)
 - `gameserver_exposed_port`: The port on which the game server will be exposed.
 - `credential_server`: The address of the credential server (null if deactivated).
@@ -106,13 +96,22 @@ Before run the competition, you can customize additional settings in the `config
 - `submission_timeout`: The timeout for flag submissions in seconds.
 - `server_addr`: The public address of the server (used for the wireguard config).
 - `network_limit_bandwidth`: The bandwidth limit for each server (e.g., "20mbit").
-- `vm-mode`: How the team boxes are run — `incus`, `incus-vm`, `privileged` or `none`. See [Team boxes](#team-boxes).
+- `vm_mode`: How the team boxes are run — `incus`, `incus-vm`, `privileged` or `none`. See [Team boxes](#team-boxes).
 - `scoreboard_freeze_time`: When to automatically freeze the scoreboard (RFC 3339, `null` to never freeze).
 - `checker_timeout`: How long a single checker run may take, in seconds.
 - `checker_concurrency`: How many checks a node runs in parallel (`0` = automatic, based on the CPUs).
 - `traffic_monitor`: Enables the per team traffic accounting on the routers.
 - `pcap`: Records the real game traffic on every router, downloadable from the admin panel. Off by default.
 - `pcap_max_size`: Size of the capture ring on each router, in MB (default `512`). The oldest files are dropped when it is reached.
+- `checkers_dir`: Where the checkers live (default `./gameserver/checkers`). One folder per service, with `checklib.py` next to them.
+- `debug`: Enable debug mode for the game server.
+- `tick_time`: The time in seconds for each tick.
+- `teams`: A list of teams with their respective configurations:
+  - `id`: The ID of the team.
+  - `name`: The name of the team.
+  - `token`: The token for the team (used for flag submission and server password).
+  - `nop`: True if the team is marked as NOP team (will not have a wireguard access server).
+  - `image`: (Optional) The image used by the team for the scoreboard (more images can be added in the frontend).
 - `nodes`: The machines taking part in the game. Empty or absent means "everything on this machine". See [Distributed deployment](#distributed-deployment).
 
 ## Team boxes
@@ -160,7 +159,7 @@ restarted too.
 
 Routers now converge on the state the control node publishes instead of being
 told once. The agent inside each router periodically asks
-`/cluster/netstate`, compares it with `ctfroute status` and repairs whatever
+`/cluster/node-sync`, compares it with `ctfroute status` and repairs whatever
 drifted: the network state, the team bans and the route to the game server. The
 game server, symmetrically, keeps its own routes towards the router fresh, so a
 router that comes back with a different address is picked up on its own.
@@ -489,6 +488,9 @@ Day to day:
 ./run.py node exec <name> -- <docker compose args>
 ```
 
+`./run.py stop` and `./run.py restart` act on every node of the cluster, like
+`start` does.
+
 ### What each machine needs
 
 On the machine you deploy **from** (usually the control node): `ssh` and
@@ -541,9 +543,9 @@ address, or one host.
 | from | to | port |
 | --- | --- | --- |
 | players | every `vpn` node | `wireguard_port`/udp |
-| each `vpn` node | every other `vpn` node | `wireguard_port + 1`/udp (the mesh) |
+| each `vpn` node, and the control node | all the others of them | `wireguard_port + 1`/udp (the mesh) |
 | each vulnbox | the `vpn` node of its team | `wireguard_port`/udp |
-| each `checker` node | the control node | `wireguard_port`/udp |
+| each `checker` node, and the organizers | the first `vpn` node | `wireguard_port`/udp |
 
 That is the whole list. The cluster API (`:8082`) and the router agents (`:8090`)
 are **never** published on a host: nodes reach them through the tunnels, at
@@ -557,8 +559,7 @@ is not exposed unless you set `gameserver_exposed_port` yourself.
   partitioning, so a slower machine simply claims less; if a worker dies its jobs
   are requeued and, if nobody picks them up before the end of the round, they are
   scored as a timeout. The control node always runs an embedded worker, which is
-  why a single machine deployment needs no configuration at all. Set
-  `CTFBOX_EMBEDDED_WORKER=0` on the game server to make it a pure scheduler.
+  why a single machine deployment needs no configuration at all.
 - **VPN**: the tunnels of each team terminate on the node they were assigned to,
   and when there is more than one VPN node they route each other's team subnets
   over the generated mesh.
@@ -569,7 +570,8 @@ is not exposed unless you set `gameserver_exposed_port` yourself.
 Checkers keep working across machines because the per flag scratch space
 (`save_flag_data` / `get_flag_data` in `checklib`) is stored on the game server
 instead of the local disk: PUT_FLAG and GET_FLAG of the same flag may run on two
-different nodes.
+different nodes. When the game server cannot be reached the check ends as
+`Status.CRITICAL`, and the round does not count for the SLA of the team.
 
 ### Ports
 
@@ -583,22 +585,15 @@ different nodes.
 | `wireguard_port` | player, vulnbox and admin tunnels |
 | `wireguard_port + 1` | node to node mesh (distributed deployments only) |
 
-- `debug`: Enable debug mode for the game server.
-- `tick_time`: The time in seconds for each tick.
-- `teams`: A list of teams with their respective configurations:
-  - `id`: The ID of the team.
-  - `name`: The name of the team.
-  - `token`: The token for the team (used for flag submission and server password).
-  - `nop`: True if the team is marked as NOP team (will not have a wireguard access server).
-  - `image`: (Optional) The image used by the team for the scoreboard (more images can be added in the frontend).
-
 ## Credential Service
 
-You can also give wireguard profile, password and ip to each team member using a credential distribution service enabling it in the config, that will read pins (generated in router/team\<id\>/pins.json) that can be used to access the competition. The web-platform will require a PIN to login and access to download the wireguard profile and on the team token. Admins can access and read PIN on /admin page, logging-in with the gameserver token.
+Set `credential_server` in the config to hand out the credentials from a web page: each team member logs in with a PIN and gets a WireGuard profile, the team token (also the password of the VM) and the address of the VM. The PINs are generated in `router/configs/team<id>/pins.json`; the organizers read them on the `/admin` page, logging in with the `gameserver_token`.
+
+A PIN is six digits long, so after 30 wrong ones in five minutes the service makes that client wait. If you publish it through a reverse proxy, make sure that the proxy sets `X-Forwarded-For`: without it all the players look like one client, and share that limit.
 
 ## Features
 - Attack and Defense Simulations: Simulate various cybersecurity attack and defense scenarios.
-- Multiple Services: Includes services like Notes and Polls with checkers and exploits for each.
+- Multiple Services: Includes two services, Pwnzer0tt1Shop and PCSS, with their checkers.
 - Infrastructure Setup: Uses Docker Compose for easy setup and management of the infrastructure.
 - Extensible: Easily add new services, checkers, and exploits.
 

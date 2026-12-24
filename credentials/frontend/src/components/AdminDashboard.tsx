@@ -1,71 +1,52 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { fetchTeams, Team } from '../scripts/net';
-import { Accordion, ActionIcon, Alert, Box, Container, Paper, ScrollAreaAutosize, Space, Title } from '@mantine/core';
-import { useLoginToken } from '../scripts/utils';
-import { IoLogOut } from 'react-icons/io5';
+import { Accordion, ActionIcon, Box, ScrollAreaAutosize, Text, Title } from '@mantine/core';
+import { useApi } from '../scripts/utils';
 import { FaArrowRight, FaArrowLeft } from "react-icons/fa";
+import { Panel } from './Panel';
 
-export const AdminDashboard = () => {
-    const [teams, setTeams] = useState<Team[]>([]);
-    const [message, setMessage] = useState({
-        message: '',
-        error: false,
-    });
-    const navigate = useNavigate();
+const TeamPins = ({ pins }: { pins: Team["pins"] }) => {
+    const [index, setIndex] = useState(0);
 
-    useEffect(() => {
-        fetchTeams()
-            .then(data => setTeams(data))
-            .catch(error => setMessage({
-                message: error,
-                error: true
-            }));
-    }, [navigate]);
-
-    const [_, setToken] = useLoginToken()
-
-    const [shownProfile, setShownProfile] = useState(0);
-
-
-    if (!teams) {
-        return <Box>Loading...</Box>;
+    if (pins.length === 0) {
+        return <Text py="md" ta="center" c="dimmed">This team has no profile yet</Text>;
     }
+    const { pin, profile } = pins[index];
 
-    const items = teams.map((item) => (
-        <Accordion.Item key={item.id} value={`team${item.id}`}>
-            <Accordion.Control onClick={() => setShownProfile(0)} style={{ userSelect: "none" }}>{item.name}</Accordion.Control>
-            <Accordion.Panel>
-                <Box className='center-flex-col' py={40}>
-                    <small style={{ userSelect: "none" }}>Profile {shownProfile + 1}</small>
-                    <Box className='center-flex' style={{ flex: 1, width: "100%" }}>
-                        <FaArrowLeft onClick={() => setShownProfile(shownProfile == 0 ? shownProfile : (shownProfile - 1) % item.pins.length)} size={25} cursor="pointer" />
-                        <Box style={{ flex: 1 }} />
-                        <Title order={1} style={{ userSelect: "none" }}>{item.pins[shownProfile].pin}</Title>
-                        <Box style={{ flex: 1 }} />
-                        <FaArrowRight onClick={() => setShownProfile((shownProfile == item.pins.length - 1 ? shownProfile : shownProfile + 1) % item.pins.length)} size={25} cursor="pointer" />
-                    </Box>
-                </Box>
-            </Accordion.Panel>
-        </Accordion.Item>
-    ));
-
-    return <Container size="sm" className='center-flex' style={{ flex: 1 }}>
-        <Paper bg="dark" p={30} radius={10} style={{ flex: 1 }}>
-            <ScrollAreaAutosize display="block" mah="90vh">
-                <Box className='center-flex'>
-                    <Title order={1}>Admin Dashboard</Title>
-                    <Box style={{ flex: 1 }} />
-                    <ActionIcon color='red' variant='light' onClick={() => setToken(null)} size="lg"><IoLogOut size={20} /></ActionIcon>
-                </Box>
-                <Space h="md" />
-                <Accordion defaultValue="Apples">
-                    {items}
-                </Accordion>
-                <Space h="md" />
-                {message.message && <Alert color={message.error ? 'red' : 'teal'}>{message.message}</Alert>}
-            </ScrollAreaAutosize>
-        </Paper>
-    </Container>
+    return <Box className='center-flex-col' py={40} style={{ userSelect: "none" }}>
+        <small>Profile {profile}</small>
+        <Box className='center-flex' style={{ width: "100%", justifyContent: "space-between" }}>
+            <ActionIcon variant="subtle" color="gray" size="lg" aria-label="Previous profile"
+                disabled={index === 0} onClick={() => setIndex(index - 1)}>
+                <FaArrowLeft size={25} />
+            </ActionIcon>
+            <Title order={1}>{pin}</Title>
+            <ActionIcon variant="subtle" color="gray" size="lg" aria-label="Next profile"
+                disabled={index === pins.length - 1} onClick={() => setIndex(index + 1)}>
+                <FaArrowRight size={25} />
+            </ActionIcon>
+        </Box>
+    </Box>
 }
 
+export const AdminDashboard = () => {
+    const { token, error, onError } = useApi();
+    const [teams, setTeams] = useState<Team[]>([]);
+
+    useEffect(() => {
+        fetchTeams(token).then(setTeams).catch(onError);
+    }, [token, onError]);
+
+    return <Panel title="Admin Dashboard" error={error}>
+        <ScrollAreaAutosize mah="80vh">
+            <Accordion>
+                {teams.map((team) => (
+                    <Accordion.Item key={team.id} value={`team${team.id}`}>
+                        <Accordion.Control>{team.name}</Accordion.Control>
+                        <Accordion.Panel><TeamPins pins={team.pins} /></Accordion.Panel>
+                    </Accordion.Item>
+                ))}
+            </Accordion>
+        </ScrollAreaAutosize>
+    </Panel>
+}

@@ -1,6 +1,6 @@
+import { modals } from "@mantine/modals";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-
-const baseUrl = import.meta.env.DEV ? "http://127.0.0.1:8888" : "";
+import { API_URL } from "./query";
 
 /*
  * There is no login here on purpose. The control room is reachable only from an
@@ -9,9 +9,7 @@ const baseUrl = import.meta.env.DEV ? "http://127.0.0.1:8888" : "";
  * and nothing to leak.
  */
 
-export class AdminForbiddenError extends Error {}
-
-export type AdminAccess = {
+type AdminAccess = {
     admin: boolean;
     ip: string;
     /** Only the published demo sets this: there is no game behind it, so the
@@ -22,8 +20,6 @@ export type AdminAccess = {
 /** Set from the whoami answer, read by adminFetch before it changes anything. */
 let readOnlyDemo = false;
 
-export const isReadOnlyDemo = () => readOnlyDemo;
-
 async function adminFetch<T>(
     path: string,
     options: RequestInit = {},
@@ -33,18 +29,10 @@ async function adminFetch<T>(
             "This is a read-only demo: run CTFBox to change anything.",
         );
     }
-    const response = await fetch(baseUrl + "/api/admin" + path, {
+    const response = await fetch(API_URL + "/api/admin" + path, {
         ...options,
-        headers: {
-            "Content-Type": "application/json",
-            ...(options.headers ?? {}),
-        },
+        headers: { "Content-Type": "application/json" },
     });
-    if (response.status === 403 || response.status === 401) {
-        throw new AdminForbiddenError(
-            "This page is only available through an admin VPN profile.",
-        );
-    }
     if (!response.ok) {
         throw new Error((await response.text()) || response.statusText);
     }
@@ -52,12 +40,20 @@ async function adminFetch<T>(
     return (text ? JSON.parse(text) : null) as T;
 }
 
-export const adminGet = <T,>(path: string) => adminFetch<T>(path);
+const adminGet = <T,>(path: string) => adminFetch<T>(path);
 export const adminSend = <T,>(path: string, method: string, body?: unknown) =>
     adminFetch<T>(path, {
         method,
         body: body === undefined ? undefined : JSON.stringify(body),
     });
+
+/** The filters actually set, as the query string of a request. */
+const queryString = (filters: Record<string, string>) => {
+    const params = new URLSearchParams(
+        Object.entries(filters).filter(([, value]) => value !== ""),
+    ).toString();
+    return params && "?" + params;
+};
 
 /** Whether the browser is currently talking through an admin profile. */
 export const useAdminAccess = () =>
@@ -105,6 +101,8 @@ export type AdminNode = {
     last_seen: string;
     alive: boolean;
     seen: boolean;
+    /** False when nothing on the node reports here: it only hosts boxes. */
+    monitored: boolean;
 };
 
 export type AdminWorker = {
@@ -144,7 +142,6 @@ export type AdminTeam = {
     game_banned: boolean;
     network_banned: boolean;
     ban_reason: string;
-    node: string;
     ip: string;
     token: string;
 };
@@ -267,22 +264,13 @@ export type AuditEntry = {
     details: string;
 };
 
-export type Announcement = {
-    id: number;
-    at: string;
-    title: string;
-    body: string;
-    severity: string;
-    visible: boolean;
-    author: string;
-};
-
 // ---------------------------------------------------------------------------
 // hooks
 // ---------------------------------------------------------------------------
 
-export const useAdminOverview = () =>
+export const useAdminOverview = (enabled: boolean) =>
     useQuery({
+        enabled,
         queryKey: ["admin", "overview"],
         queryFn: () => adminGet<AdminOverview>("/overview"),
         refetchInterval: 5000,
@@ -300,24 +288,19 @@ export const useAdminServices = () =>
         queryFn: () => adminGet<AdminService[]>("/services"),
     });
 
-export const useAdminJobs = (filters: Record<string, string> = {}) => {
-    const params = new URLSearchParams(
-        Object.entries(filters).filter(([, value]) => value !== ""),
-    ).toString();
+export const useAdminJobs = (filters: Record<string, string>) => {
+    const params = queryString(filters);
     return useQuery({
         queryKey: ["admin", "jobs", params],
-        queryFn: () => adminGet<AdminJob[]>(`/jobs${params ? "?" + params : ""}`),
+        queryFn: () => adminGet<AdminJob[]>("/jobs" + params),
         refetchInterval: 5000,
     });
 };
 
-export const useAttackGraph = (sinceRound?: number) =>
+export const useAttackGraph = () =>
     useQuery({
-        queryKey: ["admin", "attack-graph", sinceRound ?? "all"],
-        queryFn: () =>
-            adminGet<AttackEdge[]>(
-                `/attack-graph${sinceRound != null ? `?since_round=${sinceRound}` : ""}`,
-            ),
+        queryKey: ["admin", "attack-graph"],
+        queryFn: () => adminGet<AttackEdge[]>("/attack-graph"),
         refetchInterval: 15000,
     });
 
@@ -343,10 +326,8 @@ export const useTrafficMatrix = (minutes: number) =>
         refetchInterval: 15000,
     });
 
-export const useSubmissions = (filters: Record<string, string> = {}) => {
-    const params = new URLSearchParams(
-        Object.entries(filters).filter(([, value]) => value !== ""),
-    ).toString();
+export const useSubmissions = (filters: Record<string, string>) => {
+    const params = queryString(filters);
     return useQuery({
         queryKey: ["admin", "submissions", params],
         queryFn: () =>
@@ -354,21 +335,16 @@ export const useSubmissions = (filters: Record<string, string> = {}) => {
                 total: number;
                 limit: number;
                 events: SubmissionEvent[];
-            }>(`/submissions${params ? "?" + params : ""}`),
+            }>("/submissions" + params),
         refetchInterval: 10000,
     });
 };
 
-export const useSubmissionStats = (filters: Record<string, string> = {}) => {
-    const params = new URLSearchParams(
-        Object.entries(filters).filter(([, value]) => value !== ""),
-    ).toString();
+export const useSubmissionStats = (filters: Record<string, string>) => {
+    const params = queryString(filters);
     return useQuery({
         queryKey: ["admin", "submission-stats", params],
-        queryFn: () =>
-            adminGet<SubmissionStats>(
-                `/submissions/stats${params ? "?" + params : ""}`,
-            ),
+        queryFn: () => adminGet<SubmissionStats>("/submissions/stats" + params),
         refetchInterval: 10000,
     });
 };
@@ -386,9 +362,6 @@ export const usePeerTraffic = (minutes: number) =>
         refetchInterval: 15000,
     });
 
-export const suspendProfile = (address: string, suspended: boolean) =>
-    adminSend(`/vpn/profiles/${address}/suspend`, "POST", { suspended });
-
 export const usePcapStatus = () =>
     useQuery({
         queryKey: ["admin", "pcap"],
@@ -403,12 +376,8 @@ export const usePcapStatus = () =>
 
 /** The capture is a file download, so it goes through the browser rather than
  *  through fetch: the admin gate is the source address, not a header. */
-export const pcapDownloadUrl = (filters: Record<string, string>) => {
-    const params = new URLSearchParams(
-        Object.entries(filters).filter(([, value]) => value !== ""),
-    ).toString();
-    return `${baseUrl}/api/admin/pcap/download${params ? "?" + params : ""}`;
-};
+export const pcapDownloadUrl = (filters: Record<string, string>) =>
+    `${API_URL}/api/admin/pcap/download${queryString(filters)}`;
 
 export const useAuditLog = () =>
     useQuery({
@@ -417,28 +386,22 @@ export const useAuditLog = () =>
         refetchInterval: 10000,
     });
 
-export const useAdminAnnouncements = () =>
-    useQuery({
-        queryKey: ["announcements"],
-        queryFn: async () =>
-            (await fetch(baseUrl + "/api/announcements").then((r) =>
-                r.json(),
-            )) as Announcement[],
-        refetchInterval: 15000,
-    });
-
-/** Invalidates everything the admin panel shows after a mutation. */
-export const useAdminMutation = <TVars,>(
-    fn: (vars: TVars) => Promise<unknown>,
-    keys: string[] = ["admin"],
+/** Changes something, then refreshes what the panel shows. Whatever goes wrong
+ *  is said out loud: a button that silently did nothing is worse than an error. */
+export const useAdminMutation = <TVars = void,>(
+    mutationFn: (vars: TVars) => Promise<unknown>,
+    key = "admin",
 ) => {
     const queryClient = useQueryClient();
     return useMutation({
-        mutationFn: fn,
-        onSuccess: () => {
-            for (const key of keys)
-                queryClient.invalidateQueries({ queryKey: [key] });
-        },
+        mutationFn,
+        onSuccess: () => queryClient.invalidateQueries({ queryKey: [key] }),
+        onError: (error) =>
+            modals.open({
+                title: "That did not work",
+                children: error.message,
+                centered: true,
+            }),
     });
 };
 

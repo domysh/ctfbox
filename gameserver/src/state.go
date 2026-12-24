@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"sort"
 	"strconv"
@@ -38,6 +39,17 @@ type Settings struct {
 	GamePaused bool `json:"game_paused"`
 }
 
+func (s Settings) startTime() time.Time {
+	if s.StartTime == nil {
+		return time.Now()
+	}
+	return *s.StartTime
+}
+
+func (s Settings) roundLen() time.Duration {
+	return time.Duration(s.TickTime) * time.Second
+}
+
 // TeamState is the runtime view of a team.
 type TeamState struct {
 	ID            int    `json:"id"`
@@ -48,7 +60,6 @@ type TeamState struct {
 	GameBanned    bool   `json:"game_banned"`
 	NetworkBanned bool   `json:"network_banned"`
 	BanReason     string `json:"ban_reason"`
-	Node          string `json:"node"`
 	IP            string `json:"ip"`
 }
 
@@ -59,6 +70,11 @@ type ServiceState struct {
 	Weight      float64 `json:"weight"`
 	Description string  `json:"description"`
 	Present     bool    `json:"present"`
+}
+
+// checked tells whether the checker loop must run the service this round.
+func (s ServiceState) checked() bool {
+	return s.Enabled && s.Present
 }
 
 type GameState struct {
@@ -76,23 +92,25 @@ type GameState struct {
 
 var gs = &GameState{networkState: "unknown", suspendedProfiles: map[string]bool{}}
 
+// The first group is shared with config.json, where the same keys are used.
 const (
-	setTickTime         = "tick_time"
-	setFlagExpireTicks  = "flag_expire_ticks"
-	setInitialScore     = "initial_service_score"
-	setMaxFlags         = "max_flags_per_request"
-	setSubmissionTmo    = "submission_timeout"
-	setGraceTime        = "grace_time"
-	setCheckerTimeout   = "checker_timeout"
-	setEndTime          = "end_time"
-	setFreezeAt         = "scoreboard_freeze_time"
-	setFrozen           = "scoreboard_frozen"
-	setFreezeRound      = "scoreboard_freeze_round"
-	setGamePaused       = "game_paused"
-	setNetworkStateKey  = "network_state"
-	setSuspendedVPNKey  = "vpn_suspended"
-	setSettingsSeeded   = "settings_seeded"
-	settingsSeededValue = "1"
+	setTickTime        = "tick_time"
+	setFlagExpireTicks = "flag_expire_ticks"
+	setInitialScore    = "initial_service_score"
+	setMaxFlags        = "max_flags_per_request"
+	setSubmissionTmo   = "submission_timeout"
+	setGraceTime       = "grace_time"
+	setCheckerTimeout  = "checker_timeout"
+	setEndTime         = "end_time"
+	setFreezeAt        = "scoreboard_freeze_time"
+
+	setFrozen          = "scoreboard_frozen"
+	setFreezeRound     = "scoreboard_freeze_round"
+	setGamePaused      = "game_paused"
+	setPausedAt        = "game_paused_at"
+	setNetworkStateKey = "network_state"
+	setSuspendedVPNKey = "vpn_suspended"
+	setSettingsSeeded  = "settings_seeded"
 )
 
 func readSetting(key string) *string {
@@ -165,6 +183,19 @@ func settingTime(key string, fallback *time.Time) *time.Time {
 	return &parsed
 }
 
+// settingText is how a number of the configuration is stored in the settings
+// table; nil means "not set".
+func settingText(value interface{}) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
 func boolToSetting(v bool) string {
 	if v {
 		return "1"
@@ -197,31 +228,33 @@ func InitState(c *Config) {
 		if err != nil {
 			log.Panicf("Error parsing scoreboard freeze time: %v", err)
 		}
-		grace := int64(0)
-		if c.GraceTime != nil {
-			grace = *c.GraceTime
+		seed := map[string]interface{}{
+			setTickTime:        c.Round,
+			setFlagExpireTicks: c.FlagExpireTicks,
+			setInitialScore:    c.InitialServiceScore,
+			setMaxFlags:        c.MaxFlagsPerRequest,
+			setSubmissionTmo:   nil,
+			setGraceTime:       0,
+			setCheckerTimeout:  30,
 		}
-		checkerTimeout := c.CheckerTimeout
-		if checkerTimeout <= 0 {
-			checkerTimeout = 30
-		}
-		writeSetting(setTickTime, strconv.FormatInt(c.Round, 10))
-		writeSetting(setFlagExpireTicks, strconv.FormatInt(c.FlagExpireTicks, 10))
-		writeSetting(setInitialScore, strconv.FormatFloat(c.InitialServiceScore, 'f', -1, 64))
-		writeSetting(setMaxFlags, strconv.Itoa(c.MaxFlagsPerRequest))
 		if c.SubmitterTimeout != nil {
-			writeSetting(setSubmissionTmo, strconv.FormatFloat(*c.SubmitterTimeout, 'f', -1, 64))
-		} else {
-			writeSetting(setSubmissionTmo, "")
+			seed[setSubmissionTmo] = *c.SubmitterTimeout
 		}
-		writeSetting(setGraceTime, strconv.FormatInt(grace, 10))
-		writeSetting(setCheckerTimeout, strconv.FormatInt(checkerTimeout, 10))
+		if c.GraceTime != nil {
+			seed[setGraceTime] = *c.GraceTime
+		}
+		if c.CheckerTimeout > 0 {
+			seed[setCheckerTimeout] = c.CheckerTimeout
+		}
+		for key, value := range seed {
+			writeSetting(key, settingText(value))
+		}
 		writeSetting(setEndTime, timeToSetting(endTime))
 		writeSetting(setFreezeAt, timeToSetting(freezeAt))
 		writeSetting(setFrozen, "0")
 		writeSetting(setFreezeRound, "-1")
 		writeSetting(setGamePaused, "0")
-		writeSetting(setSettingsSeeded, settingsSeededValue)
+		writeSetting(setSettingsSeeded, "1")
 	}
 
 	syncTeamsFromConfig(c)
@@ -283,7 +316,6 @@ func syncTeamsFromConfig(c *Config) {
 			Token:     token,
 			Image:     t.Image,
 			Nop:       t.Nop,
-			Node:      t.Node,
 			UpdatedAt: time.Now(),
 		}
 		if _, err := conn.NewInsert().Model(row).Exec(ctx); err != nil {
@@ -392,7 +424,6 @@ func ReloadState() {
 			GameBanned:    t.GameBanned,
 			NetworkBanned: t.NetworkBanned,
 			BanReason:     t.BanReason,
-			Node:          t.Node,
 			IP:            teamIDToIP(t.ID),
 		})
 	}
@@ -478,19 +509,6 @@ func (s *GameState) ServiceNames() []string {
 	return out
 }
 
-// CheckedServices returns the services the checker loop must run this round.
-func (s *GameState) CheckedServices() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]string, 0, len(s.services))
-	for _, svc := range s.services {
-		if svc.Enabled && svc.Present {
-			out = append(out, svc.Name)
-		}
-	}
-	return out
-}
-
 func (s *GameState) ServiceWeight(name string) float64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -537,7 +555,7 @@ func (s *GameState) TeamByIP(ip string) *TeamState {
 }
 
 func (s *GameState) RoundLen() time.Duration {
-	return time.Duration(s.Settings().TickTime) * time.Second
+	return s.Settings().roundLen()
 }
 
 func (s *GameState) GraceDuration() time.Duration {
@@ -549,11 +567,7 @@ func (s *GameState) CheckerTimeout() time.Duration {
 }
 
 func (s *GameState) StartTime() time.Time {
-	st := s.Settings().StartTime
-	if st == nil {
-		return time.Now()
-	}
-	return *st
+	return s.Settings().startTime()
 }
 
 func (s *GameState) EndTime() *time.Time {
@@ -584,16 +598,13 @@ func (s *GameState) SuspendedProfiles() []string {
 	return out
 }
 
-func (s *GameState) IsProfileSuspended(address string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.suspendedProfiles[address]
-}
-
 // SetProfileSuspended cuts one VPN profile off the game network, or lets it
 // back in. Only that profile is touched: the rest of its team keeps playing.
 func (s *GameState) SetProfileSuspended(address string, suspended bool) {
+	// Held while writing too: two changes at once must not store a list that
+	// misses one of them.
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if suspended {
 		s.suspendedProfiles[address] = true
 	} else {
@@ -603,7 +614,6 @@ func (s *GameState) SetProfileSuspended(address string, suspended bool) {
 	for entry := range s.suspendedProfiles {
 		addresses = append(addresses, entry)
 	}
-	s.mu.Unlock()
 	sort.Strings(addresses)
 	writeSetting(setSuspendedVPNKey, strings.Join(addresses, ","))
 }
@@ -641,9 +651,10 @@ func (s *GameState) SetScoreboardFreezeAt(at *time.Time) {
 	s.mu.Lock()
 	s.settings.ScoreboardFreezeAt = at
 	s.mu.Unlock()
-	_ = patchConfigFile(map[string]interface{}{
-		"scoreboard_freeze_time": nullableTimeJSON(at),
-	})
+	statusCache.invalidate()
+	if err := patchConfigFile(map[string]interface{}{setFreezeAt: nullableTimeJSON(at)}); err != nil {
+		log.Errorf("Error writing config.json: %v", err)
+	}
 }
 
 func nullableTimeJSON(t *time.Time) interface{} {
@@ -658,16 +669,7 @@ func (s *GameState) SetGamePaused(paused bool) {
 	s.mu.Lock()
 	s.settings.GamePaused = paused
 	s.mu.Unlock()
-}
-
-// EffectiveScoreboardRound is the round whose ranking must be served: the
-// freeze round while the scoreboard is frozen, the live one otherwise.
-func (s *GameState) EffectiveScoreboardRound(currentRound int) int {
-	st := s.Settings()
-	if st.ScoreboardFrozen && st.ScoreboardFreezeRd >= 0 && st.ScoreboardFreezeRd < currentRound {
-		return st.ScoreboardFreezeRd
-	}
-	return currentRound
+	statusCache.invalidate()
 }
 
 // initScoreboard makes sure every (team, service) pair has a score row. It is

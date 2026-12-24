@@ -10,9 +10,8 @@
 # * only on the two branches that matter, and only when something that reaches
 #   the published page changed - a commit to run.py or to the game server does
 #   not move a pixel of it;
-# * a pull request from this repository is skipped, because the push that
-#   created it already ran. Only a fork's pull request needs its own run, since
-#   its pushes never reach us.
+# * a pull request from one of those two branches is skipped, because the push
+#   that created it already ran.
 name: Site
 
 on:
@@ -45,11 +44,12 @@ concurrency:
 jobs:
   build:
     name: Build site
-    # A pull request opened from a branch of this repository was already built
-    # by the push that created it; only a fork needs a run of its own.
+    # A pull request from main or dev was already built by the push that created
+    # it; forks and feature branches need a run of their own.
     if: >-
       github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name != github.repository
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !contains(fromJSON('["main", "dev"]'), github.head_ref)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -72,18 +72,10 @@ jobs:
         working-directory: editor
         run: bun run build
 
-      - name: Install scoreboard dependencies
-        working-directory: gameserver/frontend
-        run: bun install --frozen-lockfile
-
-      - name: Build the scoreboard
-        working-directory: gameserver/frontend
-        run: bun run build
-
-      # Assembles the frontend build, the demo fixtures and the exported editor
-      # into _site. The frontend is already built, hence --skip-build.
+      # Builds the scoreboard and assembles it, the demo fixtures and the
+      # exported editor into _site.
       - name: Assemble the site
-        run: ./demo/build.py --skip-build --out _site
+        run: ./demo/build.py --out _site
 
       - name: Check the site is complete
         run: |

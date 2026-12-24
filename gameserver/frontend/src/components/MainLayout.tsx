@@ -1,134 +1,71 @@
-import {
-    AppShell,
-    Box,
-    Button,
-    Container,
-    Loader,
-    LoadingOverlay,
-    Space,
-    Title,
-} from "@mantine/core";
+import { AppShell, Button, Container, Group, LoadingOverlay, Title } from "@mantine/core";
+import { useQueryClient } from "@tanstack/react-query";
+import { ReactNode, useEffect } from "react";
 import { Link } from "react-router-dom";
+import { AdminPage } from "../pages/AdminPage";
 import { RulesContent } from "../pages/RulesContent";
 import { ScoreboardPage } from "../pages/ScoreboardPage";
 import { ScoreboardTeamDetail } from "../pages/ScoreboardTeamDetail";
-import { useStatusQuery } from "../scripts/query";
-import { useEffect, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { NotFoundContent } from "./NotFoundContent";
-import { AdminPage } from "../pages/AdminPage";
 import { useAdminAccess } from "../scripts/admin";
+import { useStatusQuery } from "../scripts/query";
 import { useGlobalState } from "../scripts/utils";
+import { NotFoundContent } from "./NotFoundContent";
 
-type Pages =
-    | "rules"
-    | "scoreboard"
-    | "scoreboard-team"
-    | "admin"
-    | "not-found"
-    | "loading";
+const PAGES = {
+    rules: <RulesContent />,
+    scoreboard: <ScoreboardPage />,
+    "scoreboard-team": <ScoreboardTeamDetail />,
+    admin: <AdminPage />,
+    "not-found": <NotFoundContent />,
+} satisfies Record<string, ReactNode>;
 
-export const MainLayout = ({ page }: { page: Pages }) => {
-    const config = useStatusQuery();
+type Page = keyof typeof PAGES;
+
+const NavButton = ({ to, active, color = "cyan", children }: {
+    to: string;
+    active: boolean;
+    color?: string;
+    children: ReactNode;
+}) => (
+    <Button component={Link} to={to} color={color} variant={active ? "filled" : "outline"}>
+        {children}
+    </Button>
+);
+
+export const MainLayout = ({ page }: { page: Page }) => {
+    const { headerComponents, loading } = useGlobalState();
     // The control room button only exists for whoever is connected through an
     // admin VPN profile: to everybody else the page simply is not there.
-    const adminAccess = useAdminAccess();
-    const [oldRound, setOldRound] = useState(-1);
+    const isAdmin = useAdminAccess().data?.admin;
+
+    // The scoreboard moves when a round ends, and when it is frozen or revealed.
     const queryClient = useQueryClient();
-
-    const { headerComponents, setHeaderComponents, loading } = useGlobalState();
-
+    const { current_round, scoreboard_frozen, freeze_round } = useStatusQuery().data ?? {};
     useEffect(() => {
-        if (!config.isFetching && oldRound != config.data?.current_round) {
-            setOldRound(config.data?.current_round ?? -1);
-            queryClient.invalidateQueries({
-                queryKey: ["scoreboard"],
-            });
-        }
-    }, [config.isFetching]);
-
-    useEffect(() => {
-        if (!["scoreboard-team"].includes(page)) {
-            setHeaderComponents(null);
-        }
-    }, [page]);
-
-    const renderedPage = useMemo(() => {
-        if (page == "not-found") return <NotFoundContent key="not-found" />;
-        if (page == "rules") return <RulesContent key="rules" />;
-        if (page == "scoreboard") return <ScoreboardPage key="scoreboard" />;
-        if (page == "scoreboard-team")
-            return <ScoreboardTeamDetail key="scoreboard-team" />;
-        if (page == "admin") return <AdminPage key="admin" />;
-        return <Loader size={40} />;
-    }, [page]);
+        queryClient.invalidateQueries({ queryKey: ["scoreboard"] });
+    }, [queryClient, current_round, scoreboard_frozen, freeze_round]);
 
     return (
         <AppShell header={{ height: 60 }} padding="md">
             <AppShell.Header>
-                <Box className="center-flex" style={{ height: "100%" }}>
-                    <Space w="md" />
-                    <img
-                        src="/logo.png"
-                        alt="CTFBox Logo"
-                        width={40}
-                        height={40}
-                    />
-                    <Title ml="5px" order={2}>
-                        CTFBox
-                    </Title>
-                    <Box flex={1} />
+                <Group h="100%" px="md" gap="md" wrap="nowrap">
+                    <Group gap={5} wrap="nowrap" flex={1}>
+                        <img src="/logo.png" alt="CTFBox Logo" width={40} height={40} />
+                        <Title order={2}>CTFBox</Title>
+                    </Group>
                     {headerComponents}
-                    <Box className="center-flex">
-                        <Title order={5}>
-                            <Link to="/rules">
-                                <Button
-                                    color="cyan"
-                                    variant={
-                                        page == "rules" ? "filled" : "outline"
-                                    }
-                                >
-                                    Rules
-                                </Button>
-                            </Link>
-                        </Title>
-                        <Space w="md" />
-                        <Title order={5}>
-                            <Link to="/scoreboard">
-                                <Button
-                                    color="cyan"
-                                    variant={
-                                        page == "scoreboard"
-                                            ? "filled"
-                                            : "outline"
-                                    }
-                                >
-                                    Scoreboard
-                                </Button>
-                            </Link>
-                        </Title>
-                        {adminAccess.data?.admin && (
-                            <>
-                                <Space w="md" />
-                                <Title order={5}>
-                                    <Link to="/admin">
-                                        <Button
-                                            color="grape"
-                                            variant={
-                                                page == "admin"
-                                                    ? "filled"
-                                                    : "outline"
-                                            }
-                                        >
-                                            Admin
-                                        </Button>
-                                    </Link>
-                                </Title>
-                            </>
-                        )}
-                        <Space w="md" />
-                    </Box>
-                </Box>
+                    <NavButton to="/rules" active={page === "rules"}>
+                        Rules
+                    </NavButton>
+                    <NavButton to="/scoreboard" active={page === "scoreboard"}>
+                        Scoreboard
+                    </NavButton>
+                    {isAdmin && (
+                        <NavButton to="/admin" active={page === "admin"} color="grape">
+                            Admin
+                        </NavButton>
+                    )}
+                </Group>
             </AppShell.Header>
             <AppShell.Main style={{ position: "relative" }}>
                 <LoadingOverlay
@@ -137,7 +74,7 @@ export const MainLayout = ({ page }: { page: Pages }) => {
                     overlayProps={{ blur: 2 }}
                     loaderProps={{ size: "xl", color: "cyan" }}
                 />
-                <Container fluid>{renderedPage}</Container>
+                <Container fluid>{PAGES[page]}</Container>
             </AppShell.Main>
         </AppShell>
     );

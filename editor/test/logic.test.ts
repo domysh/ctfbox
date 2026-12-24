@@ -30,6 +30,37 @@ describe("config", () => {
         expect(back).toEqual(config);
     });
 
+    test("keeps every field run.py knows about", () => {
+        const config: Config = {
+            ...sample(),
+            pcap: true,
+            pcap_max_size: 1024,
+            checkers_dir: "./my-checkers",
+            nodes: [
+                { ...defaultNode(0), address: "10.0.0.1" },
+                {
+                    ...defaultNode(1),
+                    address: "10.0.0.1",
+                    local: true,
+                    wireguard_port: 51500,
+                    weight: 3,
+                    vm_teams: [1, 2],
+                },
+            ],
+        };
+        expect(parseConfig(JSON.parse(configToJson(config)))).toEqual(config);
+    });
+
+    test("an emptied port is the same as the switch turned off", () => {
+        const written = serializeConfig({
+            ...sample(),
+            gameserver_exposed_port: "",
+            credential_server: "",
+        });
+        expect(written.gameserver_exposed_port).toBeNull();
+        expect(written.credential_server).toBeNull();
+    });
+
     test("round trips through the compressed form", () => {
         const config = sample();
         expect(importConfig(compressConfig(config))).toEqual(config);
@@ -187,9 +218,40 @@ describe("topology", () => {
         const warnings = validateTopology(config).join("\n");
         expect(warnings).toContain("declare the 'control' role");
         expect(warnings).toContain("Duplicated node name 'a'");
-        expect(warnings).toContain("has no public_address");
+        expect(warnings).toContain("has no address: the players");
         expect(warnings).toContain("Unknown roles");
-        expect(warnings).toContain("has no ssh target");
+        expect(warnings).toContain("Node 'c' is never deployed");
+    });
+
+    test("a box pinned twice is built once, vm_teams first", () => {
+        const config: Config = {
+            ...sample(),
+            nodes: [
+                { ...defaultNode(0), name: "a", teams: [1, 2] },
+                { ...defaultNode(1), name: "b", roles: ["vm"], vm_teams: [1] },
+            ],
+        };
+        const vm = assignTeams(config, "vm");
+        expect(vm.b).toContain(1);
+        expect(vm.a).not.toContain(1);
+        expect([...vm.a, ...vm.b].sort()).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    });
+
+    test("nodes sharing a machine need ports two apart", () => {
+        const nodes = (port: number) => [
+            { ...defaultNode(0), name: "a", address: "x" },
+            {
+                ...defaultNode(1),
+                name: "b",
+                address: "x",
+                local: true,
+                wireguard_port: port,
+            },
+        ];
+        const warnings = (port: number) =>
+            validateTopology({ ...sample(), nodes: nodes(port) });
+        expect(warnings(51001).join()).toContain("all want UDP 51001");
+        expect(warnings(51002)).toEqual([]);
     });
 
     test("a VM node with no VPN node anywhere is flagged", () => {
@@ -199,22 +261,27 @@ describe("topology", () => {
                 { ...defaultNode(0), name: "a", roles: ["control", "vm"], address: "10.0.0.1" },
             ],
         };
+        expect(effectiveNodes(config)[0].roles).toContain("router");
         expect(validateTopology(config).join("\n")).toContain(
-            "no node has the 'vpn' role",
+            "No node has the 'vpn' role",
         );
     });
 });
 
 describe("the control node", () => {
-    test("is the first one, whatever the config says", () => {
+    test("is the one the config names, wherever it stands", () => {
         const config = parseConfig({
             nodes: [
                 { name: "front", roles: ["vpn", "vm"] },
                 { name: "edge", roles: ["control", "vpn"] },
+                { name: "late", roles: ["control", "vm"] },
             ],
         });
-        expect(config.nodes[0].roles).toContain("control");
-        expect(config.nodes[1].roles).not.toContain("control");
+        expect(config.nodes.map((node) => node.roles)).toEqual([
+            ["vpn", "vm"],
+            ["control", "vpn"],
+            ["vm"],
+        ]);
     });
 
     test("keeps the control role even when a config drops it", () => {

@@ -7,6 +7,7 @@ volumes/
 /.ctfbox-compose.yml
 /.ctfbox-compose*.yml
 /.ctfbox-sim-compose*.yml
+/.ctfbox-sim-deploy_info
 /.ctfbox-sim-teams.yml
 /.ctfbox-secrets-tmp
 /.ctfbox-secrets-tmp/** */
@@ -19,3 +20,5 @@ incus/data
 
 # Output of ./demo/build.py: the assembled public site.
 _site/
+graphify-out/
+

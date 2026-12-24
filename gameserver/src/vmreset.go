@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -27,17 +28,14 @@ import (
 
 var vmAgentClient = &http.Client{Timeout: 20 * time.Second}
 
-// vmNodeOfTeam is the node hosting a team's box, following the same assignment
-// run.py wrote into the configuration.
-func vmNodeOfTeam(teamID int) *NodeInfo {
-	for index, node := range conf.Nodes {
-		for _, hosted := range node.VMTeams {
-			if hosted == teamID {
-				return &conf.Nodes[index]
-			}
+// vmNodeOfTeam is the name of the node hosting a team's box.
+func vmNodeOfTeam(teamID int) string {
+	for _, node := range conf.Nodes {
+		if slices.Contains(node.VMTeams, teamID) {
+			return node.Name
 		}
 	}
-	return nil
+	return processNode
 }
 
 type vmResetResponse struct {
@@ -64,16 +62,12 @@ func handleAdminResetVM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	node := vmNodeOfTeam(teamID)
-	nodeName := processNode
-	if node != nil {
-		nodeName = node.Name
-	}
-	if node != nil && node.Name != processNode {
+	nodeName := vmNodeOfTeam(teamID)
+	if nodeName != processNode {
 		http.Error(w, fmt.Sprintf(
 			"The box of team %d runs on node %q, which the control room cannot reach. "+
 				"Run './run.py resetvm %d' from the machine you deploy with.",
-			teamID, node.Name, teamID), http.StatusConflict)
+			teamID, nodeName, teamID), http.StatusConflict)
 		return
 	}
 

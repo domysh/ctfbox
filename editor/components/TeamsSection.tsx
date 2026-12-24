@@ -2,6 +2,7 @@
 
 import {
     ActionIcon,
+    Alert,
     Badge,
     Button,
     Group,
@@ -15,9 +16,15 @@ import {
 } from "@mantine/core";
 import { NumberField } from "./NumberField";
 import { useState } from "react";
-import { MdAdd, MdDelete, MdRefresh } from "react-icons/md";
-import { MdGroups } from "react-icons/md";
-import { Config, Team, generateTeams, randomToken } from "@/lib/config";
+import { MdAdd, MdDelete, MdGroups, MdRefresh } from "react-icons/md";
+import {
+    Config,
+    MAX_TEAM_ID,
+    Team,
+    generateTeams,
+    randomToken,
+} from "@/lib/config";
+import { teamProblems } from "@/lib/topology";
 import { SectionCard } from "./SectionCard";
 
 export const TeamsSection = ({
@@ -45,10 +52,12 @@ export const TeamsSection = ({
         update({ teams: config.teams.filter((_, i) => i !== index) });
 
     const addTeam = () => {
-        const nextId = config.teams.reduce(
-            (max, team) => Math.max(max, team.id + 1),
-            0,
-        );
+        // The one after the last, or the first hole once the range is over.
+        const used = new Set(config.teams.map((team) => team.id));
+        let nextId = Math.max(-1, ...used) + 1;
+        if (nextId > MAX_TEAM_ID)
+            for (nextId = 0; used.has(nextId); ) nextId++;
+        if (nextId > MAX_TEAM_ID) return;
         update({
             teams: [
                 ...config.teams,
@@ -62,6 +71,8 @@ export const TeamsSection = ({
             ],
         });
     };
+
+    const problem = teamProblems(config);
 
     return (
         <SectionCard
@@ -79,6 +90,8 @@ export const TeamsSection = ({
                     label="Number of teams"
                     min={0}
                     max={249}
+                    clampBehavior="strict"
+                    allowDecimal={false}
                     w={180}
                     value={count}
                     onChange={setCount}
@@ -107,6 +120,12 @@ export const TeamsSection = ({
                 </Button>
             </Group>
 
+            {problem && (
+                <Alert color="red" mb="md">
+                    {problem}
+                </Alert>
+            )}
+
             {config.teams.length === 0 ? (
                 <Text c="dimmed">
                     No team yet: generate them, or import an existing
@@ -132,7 +151,7 @@ export const TeamsSection = ({
                                         <NumberField
                                             size="xs"
                                             min={0}
-                                            max={249}
+                                            max={MAX_TEAM_ID}
                                             value={team.id}
                                             fallback={0}
                                             onValueChange={(value) =>

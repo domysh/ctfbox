@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,51 +13,38 @@ import (
 	"time"
 
 	"game/log"
-
-	"github.com/pkg/errors"
 )
 
 // ctfRouteCommand talks to the router container sitting next to us through the
-// shared unix socket.
+// shared unix socket. It has a deadline because the game loop waits for it.
 func ctfRouteCommand(cmd string) error {
 	conn, err := net.Dial("unix", "/unixsk/ctfroute.sock")
 	if err != nil {
-		log.Debugf("Failed to connect to the ctf router: %v", err)
 		return err
 	}
 	defer conn.Close()
-	heloReceived := false
-	for {
-		response := make([]byte, 1024)
-		read, err := conn.Read(response)
+	if err := conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return err
+	}
+
+	reader := bufio.NewReader(conn)
+	expect := func(want string) error {
+		line, err := reader.ReadString('\n')
 		if err != nil {
-			log.Debugf("Failed to read response from the ctf router: %v", err)
 			return err
 		}
-		if read > 0 {
-			strippedResponse := strings.Trim(string(response[:read]), "\n ")
-			if !heloReceived {
-				if strippedResponse == "HELO" {
-					heloReceived = true
-					if _, err = conn.Write([]byte(cmd + "\n")); err != nil {
-						log.Debugf("Failed to send data to the ctf router: %v", err)
-						return err
-					}
-					log.Debugf("Sent %v CTF Route command", cmd)
-				} else {
-					log.Debugf("Failed to %v CTF Route (no HELO): '%s'", cmd, strippedResponse)
-					return errors.New("unexpected response (no HELO)")
-				}
-			} else {
-				if strippedResponse == "OK" {
-					log.Debugf("CTF Route %v done", cmd)
-					return nil
-				}
-				log.Debugf("Failed to %v CTF Route (unexpected response): '%s'", cmd, strippedResponse)
-				return errors.New("unexpected response")
-			}
+		if line = strings.TrimSpace(line); line != want {
+			return fmt.Errorf("unexpected response from the router to %s: %q", cmd, line)
 		}
+		return nil
 	}
+	if err := expect("HELO"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(conn, cmd); err != nil {
+		return err
+	}
+	return expect("OK")
 }
 
 var routerAgentClient = &http.Client{Timeout: 10 * time.Second}
@@ -65,10 +54,7 @@ var routerAgentClient = &http.Client{Timeout: 10 * time.Second}
 func remoteRouterNodes() []NodeInfo {
 	nodes := make([]NodeInfo, 0)
 	for _, node := range conf.Nodes {
-		if node.Name == processNode {
-			continue
-		}
-		if node.HasRole("vpn") || node.HasRole("router") {
+		if node.Name != processNode && node.RunsRouter() {
 			nodes = append(nodes, node)
 		}
 	}
@@ -176,16 +162,4 @@ func CtfRouteBanTeam(teamID int) error {
 
 func CtfRouteUnbanTeam(teamID int) error {
 	return ctfRouteBroadcast(fmt.Sprintf("UNBAN %d", teamID))
-}
-
-// applyNetworkBans re-applies every ban after a router restart.
-func applyNetworkBans() {
-	for _, team := range gs.Teams() {
-		if !team.NetworkBanned {
-			continue
-		}
-		if err := CtfRouteBanTeam(team.ID); err != nil {
-			log.Errorf("Error re-applying network ban for team %v: %v", team.ID, err)
-		}
-	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -131,13 +132,15 @@ func handleAdminSubmissionStats(w http.ResponseWriter, r *http.Request) {
 		ColumnExpr("count(*) AS total").
 		ColumnExpr("count(*) FILTER (WHERE reason = ?) AS accepted", reasonAccepted).
 		GroupExpr("round").
-		OrderExpr("round ASC").
+		OrderExpr("round DESC"). // the most recent ones, if there are too many
 		Limit(500).
 		Scan(ctx, &rounds); err != nil {
 		log.Errorf("Error querying submission rounds: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+
+	slices.Reverse(rounds)
 
 	writeJSON(w, map[string]interface{}{
 		"reasons": reasons,

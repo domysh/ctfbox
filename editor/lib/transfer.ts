@@ -13,18 +13,16 @@ export const compressConfig = (config: Config): string => {
     return btoa(binary);
 };
 
-export class ImportError extends Error {}
-
 /** Accepts either raw JSON or the compressed base64 form. */
 export const importConfig = (input: string): Config => {
     const text = input.trim();
-    if (!text) throw new ImportError("Nothing to import.");
+    if (!text) throw new Error("Nothing to import.");
 
     if (text.startsWith("{")) {
         try {
             return parseConfig(JSON.parse(text));
         } catch (error) {
-            throw new ImportError(
+            throw new Error(
                 `That does not look like valid JSON: ${(error as Error).message}`,
             );
         }
@@ -40,7 +38,7 @@ export const importConfig = (input: string): Config => {
         try {
             return parseConfig(JSON.parse(atob(text.replace(/\s/g, ""))));
         } catch {
-            throw new ImportError(
+            throw new Error(
                 "Could not read the configuration: paste the JSON or the compressed string produced by this editor.",
             );
         }

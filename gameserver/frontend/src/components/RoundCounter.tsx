@@ -1,109 +1,81 @@
-import { Badge, Box, Progress, Text } from "@mantine/core"
-import { useStatusQuery } from "../scripts/query"
-import { useInterval } from "@mantine/hooks"
-import { useEffect, useState } from "react"
-import { getDateFormatted, secondDurationToString } from "../scripts/time"
+import { Badge, Box, Group, Progress, Text } from "@mantine/core";
+import { ReactNode, useEffect, useState } from "react";
+import { useStatusQuery } from "../scripts/query";
+import { formatDate, secondDurationToString } from "../scripts/time";
 
+const Line = ({ left, right }: { left: ReactNode; right: ReactNode }) => (
+    <Group justify="space-between">
+        <Text size="md">{left}</Text>
+        <Text size="md">{right}</Text>
+    </Group>
+);
 
 export const RoundCounter = () => {
-    const config = useStatusQuery()
-    
-    const [roundInfo, setRoundInfo] = useState({
-        startGraceTime: new Date(0),
-        startTime: new Date(0),
-        roundLen: 0,
-        currentRound: -1,
-        currentRoundPercent: 0,
-        isGrace: false,
-        hasStarted: false,
-        timeForNextRound: 0,
-        hasEnded: false,
-        endTime: null as Date | null,
-        hasInit: false,
-    })
-
-    const updateRoundInfo = () => {
-        if (config.data == null || config.isFetching) return
-        const startGrace = new Date(config.data.start_grace)
-        const startGame = new Date(config.data.start)
-        const endGame = config.data.end != null ? new Date(config.data.end) : null
-        const now = new Date()
-        const roundLen = config.data.roundTime * 1000
-        const nextRoundAt = new Date(startGame.getTime() + (config.data.current_round+2)*roundLen)
-        const timeForNextRound = nextRoundAt.getTime() - now.getTime()
-        const nextRoundPercent = Math.min(100, 100 - ((timeForNextRound / roundLen) * 100))
-        setRoundInfo({
-            startGraceTime: startGrace,
-            startTime: new Date(config.data.start),
-            roundLen: config.data.roundTime,
-            currentRound: config.data.current_round,
-            currentRoundPercent: nextRoundPercent,
-            hasStarted: startGame < now,
-            timeForNextRound: (timeForNextRound <1000?0:timeForNextRound)/1000,
-            hasEnded: endGame != null && endGame < now,
-            endTime: config.data.end?new Date(config.data.end??0):null,
-            isGrace: startGrace <= now && startGame > now,
-            hasInit: now >= startGrace,
-        })
-    }
-
-    const timerScheduler = useInterval(updateRoundInfo, 1000, { autoInvoke: true })
-    
+    const status = useStatusQuery().data;
+    const [now, setNow] = useState(() => Date.now());
     useEffect(() => {
-        timerScheduler.start()
-        return () => timerScheduler.stop()
-    },[timerScheduler])
+        const timer = setInterval(() => setNow(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, []);
 
+    if (!status) return <Progress size="lg" color="red" value={0} />;
 
-    useEffect(updateRoundInfo, [config.isFetching])
+    const start = Date.parse(status.start);
+    const startGrace = Date.parse(status.start_grace);
+    const started = start <= now;
+    const ended = status.end != null && Date.parse(status.end) <= now;
 
-    const lastsTimeString = secondDurationToString(roundInfo.timeForNextRound)
+    // A round shows up on the scoreboard once it is over, so the next one to
+    // appear is the one being played now.
+    const roundLength = status.roundTime * 1000;
+    const nextRoundIn = start + (status.current_round + 2) * roundLength - now;
+    const progress = Math.min(100, Math.max(0, 100 - (nextRoundIn / roundLength) * 100));
+    const nextRound =
+        nextRoundIn >= 1000
+            ? `Next round in ${secondDurationToString(nextRoundIn / 1000)}`
+            : "Next round soon...";
 
-    const genInfoText = () => {
-        if (!roundInfo.hasInit){
-            if (roundInfo.startGraceTime.getTime() == roundInfo.startTime.getTime()){
-                return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-                    <Box>Game has not started!</Box>
-                    <Box>Competition will start at {getDateFormatted(roundInfo.startTime.toISOString())}</Box>
-                </Box>
-            }else{
-                return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-                    <Box>Game has not started!</Box>
-                    <Box>VM access at {getDateFormatted(roundInfo.startGraceTime.toISOString())}</Box>
-                </Box>
-            }
+    const line = () => {
+        if (!started) {
+            if (now >= startGrace)
+                return <Line left="Game will start soon..." right="Now you can access your VM" />;
+            return (
+                <Line
+                    left="Game has not started!"
+                    right={
+                        startGrace === start
+                            ? `Competition will start at ${formatDate(status.start)}`
+                            : `VM access at ${formatDate(status.start_grace)}`
+                    }
+                />
+            );
         }
-        if (!roundInfo.hasStarted){
-            return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-                <Box>Game will start soon...</Box>
-                <Box>Now you can access your VM</Box>
-            </Box>
-        }
-        if (roundInfo.hasEnded){
-            return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-                <Box>Game has ended!</Box>
-                <Box>The game network is locked</Box>
-            </Box>
-        }
-        if (roundInfo.currentRound<0){
-            return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-                <Box>Game has started!</Box>
-                <Box>Next round {lastsTimeString?'in '+lastsTimeString:'soon...'}</Box>
-            </Box>
-        }
-        return <Box style={{display:"flex", flexDirection:"row", alignItems:"center", justifyContent:"space-between"}}>
-            <Box>Current Round: {roundInfo.currentRound}</Box>
-            <Box>Next round {lastsTimeString?'in '+lastsTimeString:'soon...'}</Box>
+        if (ended) return <Line left="Game has ended!" right="The game network is locked" />;
+        return (
+            <Line
+                left={status.current_round < 0 ? "Game has started!" : `Current Round: ${status.current_round}`}
+                right={status.game_paused ? "Game paused" : nextRound}
+            />
+        );
+    };
+
+    return (
+        <Box>
+            {line()}
+            <Progress
+                size="lg"
+                value={ended ? 100 : started ? progress : 0}
+                color="red"
+                animated={!ended && !status.game_paused}
+            />
+            <Group justify="space-between" mt="sm">
+                <Badge size="md" radius="md" color="teal">
+                    Starts - {formatDate(status.start)}
+                </Badge>
+                <Badge size="md" radius="md" color="teal">
+                    Ends - {status.end ? formatDate(status.end) : "Will never End"}
+                </Badge>
+            </Group>
         </Box>
-    }
-
-    return config.isSuccess?<Box>
-        <Text size="md">{genInfoText()}</Text>
-        <Progress size="lg" value={roundInfo.hasEnded ? 100 : roundInfo.hasStarted?roundInfo.currentRoundPercent:0} color="red" animated={!roundInfo.hasEnded} />
-        <Box className="center-flex" mt="sm">
-            <Text size="md"><Badge size="md" radius="md" color="teal" >Starts - {getDateFormatted(roundInfo.startTime.toISOString())}</Badge> </Text>
-            <Box style={{flex:1}}/>
-            <Text size="md"><Badge size="md" radius="md" color="teal" >Ends - {roundInfo.endTime?getDateFormatted(roundInfo.endTime?.toISOString()??""):"Will never End"}</Badge> </Text>
-        </Box>
-    </Box>:<Progress size="lg" color="red" value={0}/>
-}
+    );
+};

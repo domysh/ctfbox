@@ -13,31 +13,23 @@ import {
 } from "@mantine/core";
 import { useState } from "react";
 import { MdDelete } from "react-icons/md";
-import {
-    adminSend,
-    useAdminAnnouncements,
-    useAdminMutation,
-} from "../../scripts/admin";
-
-const SEVERITY_COLORS: Record<string, string> = {
-    info: "blue",
-    warning: "yellow",
-    critical: "red",
-};
+import { adminSend, useAdminMutation } from "../../scripts/admin";
+import { useAnnouncementsQuery } from "../../scripts/query";
+import { SEVERITY_COLORS } from "../../scripts/utils";
 
 export const AnnouncementsPanel = () => {
-    const announcements = useAdminAnnouncements();
+    const announcements = useAnnouncementsQuery();
     const [title, setTitle] = useState("");
     const [body, setBody] = useState("");
     const [severity, setSeverity] = useState<string | null>("info");
 
     const create = useAdminMutation(
         (payload: object) => adminSend("/announcements", "POST", payload),
-        ["announcements"],
+        "announcements",
     );
     const remove = useAdminMutation(
         (id: number) => adminSend(`/announcements/${id}`, "DELETE"),
-        ["announcements"],
+        "announcements",
     );
 
     return (
@@ -58,7 +50,8 @@ export const AnnouncementsPanel = () => {
                         />
                         <Select
                             label="Severity"
-                            data={["info", "warning", "critical"]}
+                            data={Object.keys(SEVERITY_COLORS)}
+                            allowDeselect={false}
                             value={severity}
                             onChange={setSeverity}
                         />

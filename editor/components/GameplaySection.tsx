@@ -48,7 +48,7 @@ export const GameplaySection = ({ config, update }: Props) => (
                 description="Extra flags in a submission are ignored"
                 min={1}
                 value={config.max_flags_per_request}
-                fallback={1}
+                fallback={3000}
                 onValueChange={(value) =>
                     update({ max_flags_per_request: value })
                 }
@@ -58,6 +58,7 @@ export const GameplaySection = ({ config, update }: Props) => (
                 description="0 disables the limit"
                 min={0}
                 step={0.01}
+                allowDecimal
                 decimalScale={3}
                 value={config.submission_timeout ?? 0}
                 fallback={0}
