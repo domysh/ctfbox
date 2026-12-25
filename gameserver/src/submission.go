@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -40,87 +41,85 @@ const (
 	reasonRateLimit = "rate-limited"
 )
 
-// One lock per team so that a team cannot race itself, plus a global lock
-// around the score transaction.
+// submitterState serialises the requests of one team, so that it cannot race
+// itself, and remembers when it was last served.
+type submitterState struct {
+	sync.Mutex
+	last time.Time
+}
+
 var (
-	lockMap            = make(map[string]*sync.Mutex)
-	lockMappingMutex   sync.Mutex
-	lastSubmissionTime = make(map[string]time.Time)
-	submissionTimeLock sync.Mutex
-	scoreMutex         sync.Mutex
+	submitters      = make(map[int]*submitterState)
+	submittersMutex sync.Mutex
+	scoreMutex      sync.Mutex // around the score transaction
 )
 
 var scale float64 = 15 * math.Sqrt(5.0)
 var norm float64 = math.Log(math.Log(5.0)) / 12.0
 
-func teamLock(team string) *sync.Mutex {
-	lockMappingMutex.Lock()
-	defer lockMappingMutex.Unlock()
-	if lockMap[team] == nil {
-		lockMap[team] = new(sync.Mutex)
+func submitterOf(teamID int) *submitterState {
+	submittersMutex.Lock()
+	defer submittersMutex.Unlock()
+	if submitters[teamID] == nil {
+		submitters[teamID] = new(submitterState)
 	}
-	return lockMap[team]
+	return submitters[teamID]
 }
 
 func elaborateFlag(team *TeamState, flag string, resp *SubResp, round uint, settings Settings, ev *db.SubmissionEvent) {
-	var ctx context.Context = context.Background()
+	ctx := context.Background()
+	deny := func(reason string, why string) {
+		resp.Msg = fmt.Sprintf("[%s] Denied: %s", flag, why)
+		resp.Status = "DENIED"
+		resp.Reason = reason
+	}
+	fail := func(err error) {
+		log.Errorf("Error submitting flag %v of %v: %v", flag, team.Name, err)
+		resp.Msg = fmt.Sprintf("[%s] Error: notify the organizers and retry later", flag)
+		resp.Status = "ERROR"
+		resp.Reason = reasonError
+	}
+
 	info := new(db.Flag)
 	err := conn.NewSelect().Model(info).Where("id = ?", strings.Trim(flag, " \n\t\r")).Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		deny(reasonInvalid, "invalid flag")
+		return
+	}
 	if err != nil {
-		resp.Msg = fmt.Sprintf("[%s] Denied: invalid flag", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonInvalid
+		fail(err)
 		return
 	}
 	ev.Victim = info.Team
 	ev.Service = info.Service
-	if victim := gs.TeamByIP(info.Team); victim != nil {
+	victim := gs.TeamByIP(info.Team)
+	if victim != nil {
 		ev.VictimID = victim.ID
 	}
-	if team == nil {
-		resp.Msg = fmt.Sprintf("[%s] Denied: invalid team", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonInvalid
-		return
-	}
-	victim := gs.TeamByIP(info.Team)
-	if team.Nop || victim == nil || victim.Nop {
-		resp.Msg = fmt.Sprintf("[%s] Denied: flag from nop team", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonNop
+	if victim == nil || victim.Nop {
+		deny(reasonNop, "flag from nop team")
 		return
 	}
 	if victim.GameBanned {
-		resp.Msg = fmt.Sprintf("[%s] Denied: flag from a banned team", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonBanned
+		deny(reasonBanned, "flag from a banned team")
 		return
 	}
 	if info.Team == team.IP {
-		resp.Msg = fmt.Sprintf("[%s] Denied: flag is your own", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonOwn
+		deny(reasonOwn, "flag is your own")
 		return
 	}
 	if int64(round)-int64(info.Round) >= settings.FlagExpireTicks {
-		resp.Msg = fmt.Sprintf("[%s] Denied: flag too old", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonExpired
+		deny(reasonExpired, "flag too old")
 		return
 	}
-	flagSubmission := new(db.FlagSubmission)
-	if err = conn.NewSelect().Model(flagSubmission).Where("team = ? and flag_id = ?", team.IP, info.ID).Scan(ctx); err != nil {
-		if err != sql.ErrNoRows {
-			log.Errorf("Error fetching flag submission: %v", err)
-			resp.Msg = fmt.Sprintf("[%s] Error: notify the organizers and retry later", flag)
-			resp.Status = "ERROR"
-			resp.Reason = reasonError
-			return
-		}
-	} else {
-		resp.Msg = fmt.Sprintf("[%s] Denied: flag already submitted", flag)
-		resp.Status = "DENIED"
-		resp.Reason = reasonDuplicate
+	duplicate, err := conn.NewSelect().Model((*db.FlagSubmission)(nil)).
+		Where("team = ? and flag_id = ?", team.IP, info.ID).Exists(ctx)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if duplicate {
+		deny(reasonDuplicate, "flag already submitted")
 		return
 	}
 
@@ -160,10 +159,7 @@ func elaborateFlag(team *TeamState, flag string, resp *SubResp, round uint, sett
 	scoreMutex.Unlock()
 
 	if err != nil {
-		resp.Msg = fmt.Sprintf("[%s] Error: notify the organizers and retry later", flag)
-		resp.Status = "ERROR"
-		resp.Reason = reasonError
-		log.Errorf("Error submitting flag: %v", err)
+		fail(err)
 		return
 	}
 
@@ -197,27 +193,26 @@ func submitFlags(w http.ResponseWriter, r *http.Request) {
 	settings := gs.Settings()
 
 	if gs.GameEnded() {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		http.Error(w, "The game has ended", http.StatusServiceUnavailable)
 		return
 	}
 	if settings.GamePaused {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		http.Error(w, "The game is paused, retry later", http.StatusServiceUnavailable)
 		return
 	}
-
-	teamToken := r.Header.Get("X-Team-Token")
 	currentTick := db.GetExposedRound()
 	if currentTick < 0 {
-		w.WriteHeader(http.StatusServiceUnavailable)
+		http.Error(w, "The game has not started yet", http.StatusServiceUnavailable)
 		return
 	}
 
-	teamInfo := gs.TeamByToken(teamToken)
+	teamInfo := gs.TeamByToken(r.Header.Get("X-Team-Token"))
 	if teamInfo == nil || teamInfo.Nop {
-		w.WriteHeader(http.StatusUnauthorized)
+		http.Error(w, "Missing or invalid X-Team-Token", http.StatusUnauthorized)
 		return
 	}
 	if teamInfo.GameBanned {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusForbidden)
 		if err := json.NewEncoder(w).Encode([]SubResp{{
 			Status: "DENIED",
@@ -228,41 +223,36 @@ func submitFlags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lock := teamLock(teamInfo.IP)
-	lock.Lock()
-	defer lock.Unlock()
+	submitter := submitterOf(teamInfo.ID)
+	submitter.Lock()
+	defer submitter.Unlock()
 
 	if settings.SubmissionTimeout != nil {
 		limit := time.Duration(*settings.SubmissionTimeout * float64(time.Second))
-		submissionTimeLock.Lock()
-		lastSubmitTime, ok := lastSubmissionTime[teamInfo.IP]
-		if ok && time.Since(lastSubmitTime) < limit {
-			submissionTimeLock.Unlock()
+		if time.Since(submitter.last) < limit {
 			log.Debugf("Submission limit reached for team %s", teamInfo.IP)
 			ev := newSubmissionEvent(teamInfo, "", uint(currentTick))
 			ev.Status = "DENIED"
 			ev.Reason = reasonRateLimit
 			recordSubmission(ev)
-			w.WriteHeader(http.StatusTooManyRequests)
+			http.Error(w, "Too many requests, slow down", http.StatusTooManyRequests)
 			return
 		}
-		lastSubmissionTime[teamInfo.IP] = time.Now()
-		submissionTimeLock.Unlock()
+		submitter.last = time.Now()
 	}
 
+	// Room for far more than a flag per entry, not for filling our memory.
+	body := http.MaxBytesReader(w, r.Body, 1<<20+int64(settings.MaxFlagsPerRequest)*128)
 	var submittedFlags []string
-	if err := json.NewDecoder(r.Body).Decode(&submittedFlags); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := json.NewDecoder(body).Decode(&submittedFlags); err != nil {
+		http.Error(w, "The body must be a JSON list of flags", http.StatusBadRequest)
 		return
 	}
 
 	submittedFlags = submittedFlags[:min(len(submittedFlags), settings.MaxFlagsPerRequest)]
 	responses := elaborateFlags(teamInfo, submittedFlags, uint(currentTick), settings)
 
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(responses); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-	}
+	writeJSON(w, responses)
 }
 
 func serveSubmission() {

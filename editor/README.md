@@ -19,9 +19,9 @@ bun run build      # static export into out/
 
 ## How it is published
 
-`.github/workflows/static.yml` builds this app on every push, exports it
-statically and copies `out/` into `/editor/` of the GitHub Pages site next to
-the prebuilt demo scoreboard in `demo/`. Only `main` is deployed.
+`.github/workflows/static.yml` tests and exports this app, and
+`demo/build.py` overlays `out/` at `/editor/` of the GitHub Pages site, next to
+the demo scoreboard it generates. Only `main` is deployed.
 
 The export is configured with `basePath: "/editor"`; set `NEXT_PUBLIC_BASE_PATH`
 to serve it from somewhere else.

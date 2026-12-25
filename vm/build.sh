@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 apt-get update || exit 1
 apt-get -y upgrade || exit 1
 

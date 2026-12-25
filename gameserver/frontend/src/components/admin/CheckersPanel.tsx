@@ -3,11 +3,11 @@ import {
     Card,
     Code,
     Group,
+    NumberInput,
     Select,
     Stack,
     Table,
     Text,
-    TextInput,
     Title,
 } from "@mantine/core";
 import { useState } from "react";
@@ -29,11 +29,11 @@ const STATUS_LABELS: Record<number, { label: string; color: string }> = {
 
 export const CheckersPanel = ({ overview }: { overview: AdminOverview }) => {
     const services = useAdminServices();
-    const [round, setRound] = useState("");
+    const [round, setRound] = useState<number | string>("");
     const [service, setService] = useState<string | null>("");
     const [state, setState] = useState<string | null>("");
     const jobs = useAdminJobs({
-        round,
+        round: String(round),
         service: service ?? "",
         state: state ?? "",
     });
@@ -102,11 +102,13 @@ export const CheckersPanel = ({ overview }: { overview: AdminOverview }) => {
             <Card withBorder padding="md">
                 <Group align="end">
                     <Title order={4}>Checker jobs</Title>
-                    <TextInput
+                    <NumberInput
                         label="Round"
-                        placeholder={String(overview.round)}
+                        placeholder="any"
                         value={round}
-                        onChange={(event) => setRound(event.currentTarget.value)}
+                        onChange={setRound}
+                        min={0}
+                        allowDecimal={false}
                         w={110}
                     />
                     <Select

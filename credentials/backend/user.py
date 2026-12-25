@@ -1,72 +1,67 @@
-from flask import Blueprint, request, jsonify, send_file
-from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identity
-from utils import load_config_data, wireguard_path, load_pins_info
-import os
-import time
+from flask import Blueprint, send_file
+from flask_jwt_extended import create_access_token, get_jwt_identity, jwt_required
 
-user_blueprint = Blueprint('user', __name__)
+from utils import (
+    TOO_MANY_ATTEMPTS, json_field, load_config_data, load_pins, pin_limit, same_secret,
+    wireguard_path,
+)
 
-downloaded_configs = {}
+user_blueprint = Blueprint("user", __name__)
 
-@user_blueprint.route('/login', methods=['POST'])
+
+def current_profile():
+    """Team id and profile number of the caller, None when it is the admin."""
+    identity = get_jwt_identity()
+    if identity == "admin":
+        return None
+    _, team_id, profile_id = identity.split("_")
+    return int(team_id), int(profile_id)
+
+
+@user_blueprint.route("/login", methods=["POST"])
 def user_login():
-    time.sleep(0.3) # Avoid brute force attacks
-    pin = request.json.get('pin')
-    
-    profile_pin = None
-    pin_info = load_pins_info()
-    for team_pin_list in pin_info.values():
-        for pin_info in team_pin_list:
-            if pin_info['pin'] == pin:
-                profile_pin = pin_info
-                break
-    
-    if profile_pin:
-        access_token = create_access_token(
-            identity=f"user_{profile_pin['team_id']}_{profile_pin['profile_id']}",
-        )
-        return jsonify(access_token=access_token), 200
-    
-    return jsonify({"msg": "Invalid pin"}), 401
+    given = json_field("pin")
+    pin = pin_limit.attempt(
+        lambda: next((pin for pin in load_pins() if same_secret(given, pin["pin"])), False)
+    )
+    if pin is None:
+        return TOO_MANY_ATTEMPTS
+    if not pin:
+        return {"msg": "Invalid pin"}, 401
+    identity = f"user_{pin['team_id']}_{pin['profile_id']}"
+    return {"access_token": create_access_token(identity=identity)}
 
-@user_blueprint.route('/team', methods=['GET'])
+
+@user_blueprint.route("/team", methods=["GET"])
 @jwt_required()
 def get_team_info():
-    current_user = get_jwt_identity()
-    if current_user == "admin":
-        return jsonify({"msg": "Forbidden: This endpoint is for users only"}), 422
-    
-    team_id, user_id = map(int, current_user.split('_')[1:])
-    teams_data = load_config_data()
+    profile = current_profile()
+    if profile is None:
+        return {"msg": "Forbidden: This endpoint is for users only"}, 403
 
-    team = next((team for team in teams_data['teams'] if team['id'] == team_id), None)
-    
-    if not team or team['id'] != team_id:  
-        return jsonify({"msg": "Team not found"}), 404
-    
-    return jsonify({
-        "id": team['id'],
-        "team_name": team['name'],
-        "profile": user_id,
-        "token": team['token'],
-        "nop": team['nop']
-    }), 200
+    team_id, profile_id = profile
+    team = next((team for team in load_config_data()["teams"] if team["id"] == team_id), None)
+    if team is None:
+        return {"msg": "Team not found"}, 404
 
-@user_blueprint.route('/download_config/', methods=['GET'])
+    return {
+        "id": team["id"],
+        "team_name": team["name"],
+        "profile": profile_id,
+        "token": team["token"],
+    }
+
+
+@user_blueprint.route("/download_config/", methods=["GET"])
 @jwt_required()
 def download_config():
-    current_user = get_jwt_identity()
-    if current_user == "admin":
-        return jsonify({"msg": "Forbidden: This endpoint is for users only"}), 422
+    profile = current_profile()
+    if profile is None:
+        return {"msg": "Forbidden: This endpoint is for users only"}, 403
 
-    team_id, user_id = map(int, current_user.split('_')[1:])
-    
-    profile_path = wireguard_path(team_id, user_id)
-
-    if not os.path.exists(profile_path):
-        return jsonify({"msg": "Config file not found"}), 404
-    
-    return send_file(profile_path,
-        as_attachment=True,
-        download_name=f"team{team_id}-{user_id}.conf",
-    )
+    team_id, profile_id = profile
+    name = f"team{team_id}-{profile_id}.conf"
+    try:
+        return send_file(wireguard_path(team_id, name), as_attachment=True, download_name=name)
+    except FileNotFoundError:
+        return {"msg": "Config file not found"}, 404

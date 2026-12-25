@@ -32,13 +32,11 @@ const NETWORK_COLORS: Record<string, string> = {
 
 export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
     const settings = overview.settings;
-    const unhealthy = overview.nodes.filter((node) => !node.alive);
-    const [freezeAt, setFreezeAt] = useState(
-        toLocalInput(settings.scoreboard_freeze_time),
-    );
-    const [freezeRound, setFreezeRound] = useState<number | string>(
-        overview.round,
-    );
+    const unhealthy = overview.nodes.filter((node) => node.monitored && !node.alive);
+    const scheduled = settings.scoreboard_freeze_time;
+    const [freezeAt, setFreezeAt] = useState(toLocalInput(scheduled));
+    // Empty means the round of the moment the button is pressed.
+    const [freezeRound, setFreezeRound] = useState<number | string>("");
 
     const network = useAdminMutation((action: string) =>
         adminSend(`/network/${action}`, "POST"),
@@ -48,6 +46,9 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
     );
     const pause = useAdminMutation((paused: boolean) =>
         adminSend("/game/pause", "POST", { paused }),
+    );
+    const unschedule = useAdminMutation(() =>
+        adminSend("/settings", "PATCH", { clear_scoreboard_freeze_time: true }),
     );
     const reload = useAdminMutation(() => adminSend("/reload", "POST"));
 
@@ -169,16 +170,11 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
                     <Button
                         variant="subtle"
                         loading={reload.isPending}
-                        onClick={() => reload.mutate(undefined as never)}
+                        onClick={() => reload.mutate()}
                     >
                         Reload state
                     </Button>
                 </Group>
-                {network.isError && (
-                    <Text c="red" size="sm" mt="sm">
-                        {(network.error as Error).message}
-                    </Text>
-                )}
             </Card>
 
             <Card withBorder padding="md">
@@ -192,9 +188,11 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
                 <Group align="end">
                     <NumberInput
                         label="Freeze at round"
+                        placeholder={`${overview.round} (current)`}
                         value={freezeRound}
                         onChange={setFreezeRound}
                         min={0}
+                        allowDecimal={false}
                         w={160}
                     />
                     <Button
@@ -202,7 +200,7 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
                         onClick={() =>
                             freeze.mutate({
                                 frozen: true,
-                                round: Number(freezeRound),
+                                round: freezeRound === "" ? undefined : Number(freezeRound),
                             })
                         }
                     >
@@ -237,6 +235,19 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
                     >
                         Schedule
                     </Button>
+                    {scheduled && (
+                        <Button
+                            variant="outline"
+                            loading={unschedule.isPending}
+                            onClick={() =>
+                                unschedule.mutate(undefined, {
+                                    onSuccess: () => setFreezeAt(""),
+                                })
+                            }
+                        >
+                            Cancel the one at {new Date(scheduled).toLocaleString()}
+                        </Button>
+                    )}
                 </Group>
                 <Text size="xs" c="dimmed" mt="xs">
                     The scoreboard freezes on its own at this time, no need to be
@@ -304,12 +315,19 @@ export const OverviewPanel = ({ overview }: { overview: AdminOverview }) => {
                                                   ? "red"
                                                   : "gray"
                                         }
+                                        title={
+                                            node.monitored
+                                                ? undefined
+                                                : "Nothing on this node reports here: it only hosts boxes"
+                                        }
                                     >
                                         {node.alive
                                             ? "online"
                                             : node.seen
                                               ? "lost"
-                                              : "never seen"}
+                                              : node.monitored
+                                                ? "never seen"
+                                                : "not monitored"}
                                     </Badge>
                                 </Table.Td>
                                 <Table.Td>{node.address || "-"}</Table.Td>

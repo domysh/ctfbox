@@ -45,6 +45,7 @@ export const NumberField = ({
 
     return (
         <NumberInput
+            allowDecimal={false}
             {...props}
             value={draft}
             onChange={(next) => {

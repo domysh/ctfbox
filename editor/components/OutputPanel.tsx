@@ -18,7 +18,6 @@ import { useMemo, useState } from "react";
 import { MdDownload, MdUpload, MdRestartAlt } from "react-icons/md";
 import { Config, configToJson } from "@/lib/config";
 import {
-    ImportError,
     compressConfig,
     downloadConfig,
     importConfig,
@@ -68,11 +67,7 @@ export const OutputPanel = ({
             setImportText("");
             setImportError(null);
         } catch (error) {
-            setImportError(
-                error instanceof ImportError
-                    ? error.message
-                    : (error as Error).message,
-            );
+            setImportError((error as Error).message);
         }
     };
 

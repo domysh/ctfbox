@@ -86,8 +86,9 @@ export const GeneralSection = ({ config, update }: Props) => (
                 label="WireGuard profiles per team"
                 description="How many people of a team can connect at once"
                 min={1}
+                max={252}
                 value={config.wireguard_profiles}
-                fallback={1}
+                fallback={10}
                 onValueChange={(value) => update({ wireguard_profiles: value })}
             />
             <TokenInput
@@ -96,7 +97,6 @@ export const GeneralSection = ({ config, update }: Props) => (
                 value={config.gameserver_token}
                 onChange={(gameserver_token) => update({ gameserver_token })}
             />
-
         </SimpleGrid>
 
         <Group mt="lg" align="start" gap="xl" wrap="wrap">

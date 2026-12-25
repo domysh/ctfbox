@@ -1,243 +1,137 @@
-import { useEffect, useRef, useState } from 'react';
-import { create } from 'zustand'
+import { ReactNode, useEffect, useRef, useState } from "react";
+import { create } from "zustand";
 
+// In this order the first lines of a chart are the easiest to tell apart.
+const SERIES_COLORS = [
+    "blue", "orange", "green", "red", "violet", "cyan", "yellow", "pink", "teal", "grape", "lime", "indigo",
+];
+const SERIES_SHADES = [6, 3, 8];
+
+/** The color of the n-th line of a chart: the first 36 are all different. */
+export const seriesColor = (n: number) => {
+    const shade = SERIES_SHADES[Math.floor(n / SERIES_COLORS.length) % SERIES_SHADES.length];
+    return `${SERIES_COLORS[n % SERIES_COLORS.length]}.${shade}`;
+};
+
+/** The severities an announcement can have. */
+export const SEVERITY_COLORS: Record<string, string> = {
+    info: "blue",
+    warning: "yellow",
+    critical: "red",
+};
+
+type Ranked = { score: number; team: string };
+export const scoreBoardSortFunction = (a: Ranked, b: Ranked) =>
+    b.score - a.score || a.team.localeCompare(b.team);
+
+/** The interval selected on a chart, or all of it once that no longer fits. */
 export const useBrushRange = (dataLength: number) => {
-    const [range, setRange] = useState<{ startIndex: number, endIndex: number } | undefined>(undefined)
-    const [fullEndIndex, setFullEndIndex] = useState(() => Math.max(dataLength - 1, 0))
-    useEffect(() => {
-        setFullEndIndex(Math.max(dataLength - 1, 0))
-    }, [dataLength])
-    const valid = range && range.endIndex <= fullEndIndex
+    const [range, setRange] = useState<{ startIndex: number; endIndex: number }>();
+    const last = Math.max(dataLength - 1, 0);
+    const valid = range && range.endIndex <= last;
     return {
         startIndex: valid ? range.startIndex : 0,
-        endIndex: valid ? range.endIndex : fullEndIndex,
+        endIndex: valid ? range.endIndex : last,
         onChange: setRange,
-    }
-}
+    };
+};
 
-export function stringToHash(string:string) {
-
-    let hash = 0;
-
-    if (string.length == 0) return hash;
-
-    for (let i = 0; i < string.length; i++) {
-        let char = string.charCodeAt(i);
-        hash = ((hash << 5) - hash) + char;
-        hash = hash & hash;
-    }
-
-    return hash;
-}
-
-export const hashedColor = (string:string) => {
-    return GRAPH_COLOR_PALETTE[Math.abs(stringToHash(string)) % GRAPH_COLOR_PALETTE.length]
-}
-
-export const GRAPH_COLOR_PALETTE = [
-    "red", "pink", "grape", "violet", "indigo", "blue", "cyan", "teal", "green", "lime", "yellow", "orange"
-]
-
-export const scoreBoardSortFunction = (a: {score: number, team: string}, b: {score: number, team: string}) => {
-    const scoreDiff = b.score-a.score
-    if (scoreDiff !== 0) return scoreDiff
-    return a.team.localeCompare(b.team)
-}
+/** The vertical range of a chart, with some air around the values. */
+export const chartDomain = (values: number[]): [number, number] => {
+    if (values.length === 0) return [0, 0];
+    const min = values.reduce((a, b) => Math.min(a, b));
+    const max = values.reduce((a, b) => Math.max(a, b), 0);
+    return [Math.max(Math.round(min * 0.95), 0), Math.round(max * 1.05)];
+};
 
 type GlobalState = {
-    headerComponents: React.ReactNode[]|null|React.ReactNode,
-    setHeaderComponents: (components: React.ReactNode[]|null|React.ReactNode) => void,
-    loading: boolean,
-    setLoading: (loading: boolean) => void,
-}
+    headerComponents: ReactNode;
+    setHeaderComponents: (components: ReactNode) => void;
+    loading: boolean;
+    setLoading: (loading: boolean) => void;
+};
 
 export const useGlobalState = create<GlobalState>()((set) => ({
     headerComponents: null,
-    setHeaderComponents: (components) => set(() => ({ headerComponents: components })),
+    setHeaderComponents: (headerComponents) => set({ headerComponents }),
     loading: false,
-    setLoading: (loading) => set(() => ({ loading }))
-}))
+    setLoading: (loading) => set({ loading }),
+}));
 
-export const useStickyScrollableHeader = ({ headHeight, topOffset}: { headHeight: number, topOffset: number }) => {
-    const tableRef = useRef<HTMLTableElement>(null);
-    const paddingElement = useRef<HTMLDivElement | undefined>(undefined);
+/** Covers the page with the loading overlay for as long as `loading` holds. */
+export const usePageLoading = (loading: boolean) => {
+    const setLoading = useGlobalState((state) => state.setLoading);
     useEffect(() => {
-        // Find the scroll container once and keep reference
-        let scrollViewport: HTMLElement | null = null;
-        
-        // Separate function to calculate and set column widths
-        const updateHeaderSizes = () => {
-            if (!tableRef.current) return;
-            const tHead = tableRef.current.tHead;
-            if (!tHead) return;
-            
-            const tableBody = tableRef.current.tBodies[0];
-            const headerRow = tHead.rows[0];
-            
-            if (tableBody?.rows.length > 0) {
-                const firstBodyRow = tableBody.rows[0];
-                tHead.style.position = "static";
-                for (let i = 0; i < headerRow.cells.length; i++) {
-                    headerRow.cells[i].style.width = undefined as unknown as string;
-                    headerRow.cells[i].style.minWidth = undefined as unknown as string;
-                    firstBodyRow.cells[i].style.width = undefined as unknown as string;
-                    firstBodyRow.cells[i].style.minWidth = undefined as unknown as string;
-                }  
-                for (let i = 0; i < headerRow.cells.length; i++) {
-                    if (i < firstBodyRow.cells.length) {
-                        const headWidth = headerRow.cells[i].getBoundingClientRect().width;
-                        const bodyWidth = firstBodyRow.cells[i].getBoundingClientRect().width;
-                        if (bodyWidth > headWidth) {
-                            headerRow.cells[i].style.minWidth = `${bodyWidth}px`;
-                            headerRow.cells[i].style.width = `${bodyWidth}px`;
-                            firstBodyRow.cells[i].style.width = `${bodyWidth}px`;
-                            firstBodyRow.cells[i].style.minWidth = `${bodyWidth}px`;
-                        }else{
-                            firstBodyRow.cells[i].style.width = `${headWidth}px`;
-                            firstBodyRow.cells[i].style.minWidth = `${headWidth}px`;
-                            headerRow.cells[i].style.minWidth = `${headWidth}px`;
-                            headerRow.cells[i].style.width = `${headWidth}px`;
-                        }
-                        
-                    }
-                }
-                tHead.style.position = "fixed";
+        setLoading(loading);
+        return () => setLoading(false);
+    }, [loading, setLoading]);
+};
+
+/**
+ * Keeps the header of a table in view while the page scrolls past it.
+ *
+ * `position: sticky` cannot do it here: the table lives in an area that scrolls
+ * sideways, and that area is what the header would stick to.
+ */
+export const useStickyHeader = (headHeight: number, topOffset: number) => {
+    const tableRef = useRef<HTMLTableElement>(null);
+
+    useEffect(() => {
+        let frame = 0;
+        // The cells whose width is pinned: none while the header is in place.
+        let pinned: HTMLElement[] = [];
+
+        const place = (measure: boolean) => {
+            const table = tableRef.current;
+            const head = table?.tHead;
+            if (!table || !head) return;
+
+            const release = () => {
+                table.style.marginTop = "";
+                Object.assign(head.style, { position: "", top: "", left: "", width: "", zIndex: "" });
+                for (const cell of pinned) cell.style.minWidth = "";
+                pinned = [];
+            };
+            if (measure) release();
+
+            const box = table.getBoundingClientRect();
+            if (box.top - (pinned.length ? headHeight : 0) >= topOffset) {
+                if (pinned.length) release();
+                return;
             }
+            if (!pinned.length) {
+                // Out of the flow the header no longer shares its columns with
+                // the body: both keep the widths they have together.
+                pinned = [head.rows[0], table.tBodies[0]?.rows[0]].flatMap((row) => [...(row?.cells ?? [])]);
+                const widths = pinned.map((cell) => cell.getBoundingClientRect().width);
+                pinned.forEach((cell, i) => (cell.style.minWidth = `${widths[i]}px`));
+                table.style.marginTop = `${headHeight}px`;
+            }
+            Object.assign(head.style, {
+                position: "fixed",
+                top: `${topOffset}px`,
+                left: `${box.left}px`,
+                width: `${box.width}px`,
+                zIndex: "100",
+            });
         };
 
-        const scrollEvent = () => {
-            if (tableRef.current) {
-                const tHead = tableRef.current.tHead;
-                if (!tHead) return;
-                
-                // Find the table's scrollable viewport if not already found
-                if (!scrollViewport) {
-                    scrollViewport = tableRef.current.closest('.mantine-ScrollArea-viewport');
-                }
-                
-                const rect = tableRef.current.getBoundingClientRect();
-                const tableBody = tableRef.current.tBodies[0];
-                
-                if (rect.top < topOffset) {
-                    if (!paddingElement.current) {
-                        // Add padding to prevent content jump when header becomes fixed
-                        // Create a placeholder element for the fixed header
-                        // Create placeholder div with random ID for the fixed header
-                        const placeholder = document.createElement('div');
-                        const randomId = `header-placeholder-${Math.random().toString(36).substring(2, 10)}`;
-                        placeholder.id = randomId;
-                        placeholder.className = 'header-placeholder';
-                        placeholder.style.height = `${topOffset}px`;
-                        paddingElement.current = placeholder
-                        tableBody.parentNode?.insertBefore(placeholder, tableBody)
-                        // Update header sizes when switching to fixed position
-                        updateHeaderSizes();
-                    }
-
-                    // Apply fixed positioning and set horizontal transform
-                    tHead.style.position = "fixed";
-                    tHead.style.top = `${topOffset}px`;
-                    tHead.style.left = `${rect.left}px`;
-                    tHead.style.width = `${rect.width}px`;
-                    tHead.style.height = `${headHeight}px`;
-                    if (tHead.rows.length > 0) {
-                        tHead.rows[0].style.height = `${headHeight}px`;
-                    }
-                    tHead.style.zIndex = "100";
-                    
-                } else {
-                    // Restore normal positioning
-                    tHead.style.position = "static";
-                    tHead.style.top = "auto";
-                    tHead.style.left = "auto";
-                    tHead.style.width = "auto";
-                    tHead.style.transform = "none";
-                    
-                    // Remove padding when header returns to normal flow
-                    if (paddingElement.current) {
-                        paddingElement.current.remove();
-                        paddingElement.current = undefined;
-                    }
-                }
-            }
+        const schedule = (measure: boolean) => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(() => place(measure));
         };
-        
-        // Throttle events for better performance
-        let ticking = false;
-        const throttledEvent = (callback: () => void) => {
-            if (!ticking) {
-                window.requestAnimationFrame(() => {
-                    callback();
-                    ticking = false;
-                });
-                ticking = true;
-            }
-        };
+        const onScroll = () => schedule(false);
+        const onResize = () => schedule(true);
 
-        const horizontalScrollEvent = () => {
-            throttledEvent(scrollEvent)
-        }
-
-        // Setup horizontal scroll listener
-        const setupHorizontalScrollListener = () => {
-            if (tableRef.current) {
-                const viewport = (() => {
-                    // Try to find any scrollable parent
-                    let element: HTMLElement | null = tableRef.current;
-                    while (element && element !== document.documentElement) {
-                        const style = window.getComputedStyle(element);
-                        const hasOverflow = ['auto', 'scroll'].includes(style.overflowX) || 
-                                            ['auto', 'scroll'].includes(style.overflowY) ||
-                                            ['auto', 'scroll'].includes(style.overflow);
-                        const canScroll = element.scrollWidth > element.clientWidth || 
-                                         element.scrollHeight > element.clientHeight;
-                        
-                        if (hasOverflow && canScroll) {
-                            return element;
-                        }
-                        element = element.parentElement;
-                    }
-
-                    return document.scrollingElement || document.documentElement;
-                })();
-                if (viewport) {
-                    scrollViewport = viewport as HTMLElement;
-                    viewport.addEventListener('scroll', horizontalScrollEvent, { passive: true });
-                    return () => viewport.removeEventListener('scroll', horizontalScrollEvent);
-                }
-            }
-            return () => {};
-        };
-        
-        // Regular event handlers
-        const handleVerticalScroll = () => throttledEvent(scrollEvent);
-
-        // Setup horizontal scroll listener with delay to ensure DOM is ready
-        let cleanupHorizontal = setupHorizontalScrollListener();
-
-        const handleResize = () => throttledEvent(() => {
-            updateHeaderSizes();
-            scrollEvent();
-        });
-
-        // Add event listeners
-        document.addEventListener("scroll", handleVerticalScroll);
-        window.addEventListener("resize", handleResize);
-        
-        // Initialize state on mount
-        scrollEvent();
-
-        const interval = setInterval(() => {
-            cleanupHorizontal()
-            cleanupHorizontal = setupHorizontalScrollListener();
-        }, 300)
-        
+        // Captured, so that the sideways scroll of the area counts too.
+        document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+        window.addEventListener("resize", onResize);
         return () => {
-            document.removeEventListener("scroll", handleVerticalScroll);
-            window.removeEventListener("resize", handleResize);
-            clearInterval(interval)
-            cleanupHorizontal();
+            document.removeEventListener("scroll", onScroll, { capture: true });
+            window.removeEventListener("resize", onResize);
+            cancelAnimationFrame(frame);
         };
-    }, []);
-    return tableRef
-}
+    }, [headHeight, topOffset]);
+
+    return tableRef;
+};

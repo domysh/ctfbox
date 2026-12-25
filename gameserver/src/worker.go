@@ -43,6 +43,9 @@ func runChecker(job *Job, ctx context.Context) (int, string) {
 		return CRITICAL, "Checker system error"
 	}
 	cmd.Dir = workingDir
+	// Killing the checker does not kill what it spawned: without a limit a child
+	// that keeps the output open would hold this worker slot forever.
+	cmd.WaitDelay = 2 * time.Second
 
 	var outb, errb bytes.Buffer
 	cmd.Stdout = &outb
@@ -82,6 +85,9 @@ func runChecker(job *Job, ctx context.Context) (int, string) {
 	case KILLED:
 		color = log.PURPLE
 		msg = "Checker timeout (killed, service is probably down)"
+	case CRITICAL & 0xff: // an exit status is one byte long
+		log.Criticalf("Checker %v %v on %v could not do its job: %v", job.Action, job.TeamIP, job.Service, errb.String())
+		return CRITICAL, msg
 	default:
 		log.Infof("Checker unknown status %v: %v from %v on %v", job.Action, exitCode, job.TeamIP, job.Service)
 		return ERROR, msg
@@ -161,22 +167,20 @@ func startEmbeddedWorker() {
 	})
 	log.Infof("Embedded checker worker started with concurrency %d", capacity)
 
-	var running int32
+	var running atomic.Int32
 	for i := 0; i < capacity; i++ {
 		go func() {
 			for {
-				jobs := dispatcher.Claim(id, 1, 2*time.Second)
+				jobs := dispatcher.Claim(context.Background(), id, 1, 2*time.Second)
 				if len(jobs) == 0 {
 					continue
 				}
-				atomic.AddInt32(&running, 1)
-				registry.SetRunning(id, int(atomic.LoadInt32(&running)))
+				registry.SetRunning(id, int(running.Add(1)))
 				res := executeJob(jobs[0])
 				res.Worker = processNode
 				dispatcher.Complete(res)
 				registry.Completed(id, res.Status)
-				atomic.AddInt32(&running, -1)
-				registry.SetRunning(id, int(atomic.LoadInt32(&running)))
+				registry.SetRunning(id, int(running.Add(-1)))
 			}
 		}()
 	}
@@ -187,16 +191,14 @@ func startEmbeddedWorker() {
 // ----------------------------------------------------------------------------
 
 type workerHelloRequest struct {
-	Token    string   `json:"token"`
-	Name     string   `json:"name"`
-	Capacity int      `json:"capacity"`
-	Version  string   `json:"version"`
-	Services []string `json:"services"`
+	Token    string `json:"token"`
+	Name     string `json:"name"`
+	Capacity int    `json:"capacity"`
+	Version  string `json:"version"`
 }
 
 type workerHelloResponse struct {
 	WorkerID string `json:"worker_id"`
-	Round    int    `json:"round"`
 }
 
 type workerClaimRequest struct {
@@ -216,10 +218,10 @@ type remoteWorker struct {
 	base     string
 	name     string
 	capacity int
-	id       string
 	client   *http.Client
 
 	mu      sync.Mutex
+	id      string // changes when the control node restarts
 	running int
 	results []JobResult
 }
@@ -244,19 +246,19 @@ func (w *remoteWorker) post(path string, payload interface{}, out interface{}) e
 }
 
 func (w *remoteWorker) hello() error {
-	services := discoverServices()
 	var resp workerHelloResponse
 	if err := w.post("/worker/hello", workerHelloRequest{
 		Token:    conf.Token,
 		Name:     w.name,
 		Capacity: w.capacity,
 		Version:  workerProtocolVersion,
-		Services: services,
 	}, &resp); err != nil {
 		return err
 	}
+	w.mu.Lock()
 	w.id = resp.WorkerID
-	log.Infof("Registered on control node as worker %v (%d slots, %d services)", w.id, w.capacity, len(services))
+	w.mu.Unlock()
+	log.Infof("Registered on control node as worker %v (%d slots, %d services)", resp.WorkerID, w.capacity, len(discoverServices()))
 	return nil
 }
 
@@ -264,7 +266,7 @@ func (w *remoteWorker) flushResults() {
 	w.mu.Lock()
 	pending := w.results
 	w.results = nil
-	running := w.running
+	running, id := w.running, w.id
 	w.mu.Unlock()
 
 	if len(pending) == 0 && running == 0 {
@@ -272,12 +274,12 @@ func (w *remoteWorker) flushResults() {
 	}
 	if err := w.post("/worker/result", workerResultRequest{
 		Token:    conf.Token,
-		WorkerID: w.id,
+		WorkerID: id,
 		Running:  running,
 		Results:  pending,
 	}, nil); err != nil {
 		log.Errorf("Error reporting results: %v", err)
-		// Put them back, the control node will retry the job otherwise.
+		// Put them back for the next round trip.
 		w.mu.Lock()
 		w.results = append(pending, w.results...)
 		w.mu.Unlock()
@@ -321,10 +323,9 @@ func runWorkerMode() {
 		}
 	}()
 
-	slots := make(chan struct{}, capacity)
 	for {
 		w.mu.Lock()
-		free := capacity - w.running
+		free, id := capacity-w.running, w.id
 		w.mu.Unlock()
 		if free <= 0 {
 			time.Sleep(200 * time.Millisecond)
@@ -334,7 +335,7 @@ func runWorkerMode() {
 		var jobs []*Job
 		if err := w.post("/worker/claim", workerClaimRequest{
 			Token:    conf.Token,
-			WorkerID: w.id,
+			WorkerID: id,
 			Max:      free,
 		}, &jobs); err != nil {
 			log.Errorf("Error claiming jobs: %v", err)
@@ -344,19 +345,12 @@ func runWorkerMode() {
 			}
 			continue
 		}
-		if len(jobs) == 0 {
-			continue
-		}
-
+		w.mu.Lock()
+		w.running += len(jobs)
+		w.mu.Unlock()
 		for _, job := range jobs {
-			slots <- struct{}{}
-			w.mu.Lock()
-			w.running++
-			w.mu.Unlock()
 			go func(job *Job) {
-				defer func() { <-slots }()
 				res := executeJob(job)
-				res.Worker = w.id
 				w.mu.Lock()
 				w.running--
 				w.results = append(w.results, res)

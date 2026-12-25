@@ -2,8 +2,10 @@ import {
     Alert,
     Button,
     Card,
+    Code,
     Group,
     NumberInput,
+    NumberInputProps,
     SimpleGrid,
     Stack,
     Text,
@@ -19,29 +21,90 @@ import {
     useAdminMutation,
 } from "../../scripts/admin";
 
-export const SettingsPanel = ({ settings }: { settings: AdminSettings }) => {
-    const [tick, setTick] = useState<number | string>(settings.tick_time);
-    const [expire, setExpire] = useState<number | string>(
-        settings.flag_expire_ticks,
-    );
-    const [initial, setInitial] = useState<number | string>(
-        settings.initial_service_score,
-    );
-    const [maxFlags, setMaxFlags] = useState<number | string>(
-        settings.max_flags_per_request,
-    );
-    const [timeout, setTimeoutValue] = useState<number | string>(
-        settings.submission_timeout ?? 0,
-    );
-    const [grace, setGrace] = useState<number | string>(settings.grace_time);
-    const [checkerTimeout, setCheckerTimeout] = useState<number | string>(
-        settings.checker_timeout,
-    );
-    const [endTime, setEndTime] = useState(toLocalInput(settings.end_time));
+type NumberKey =
+    | "tick_time"
+    | "flag_expire_ticks"
+    | "initial_service_score"
+    | "max_flags_per_request"
+    | "submission_timeout"
+    | "grace_time"
+    | "checker_timeout";
 
-    const save = useAdminMutation((body: object) =>
-        adminSend("/settings", "PATCH", body),
-    );
+const NUMBERS: ({ key: NumberKey } & NumberInputProps)[] = [
+    {
+        key: "tick_time",
+        label: "Tick time (s)",
+        description: "Length of one round, applied from the next one",
+        min: 5,
+    },
+    {
+        key: "flag_expire_ticks",
+        label: "Flag expiration (ticks)",
+        description: "How many rounds a flag stays worth points",
+        min: 1,
+    },
+    {
+        key: "initial_service_score",
+        label: "Initial service score",
+        description: "Only affects services added from now on",
+        min: 1,
+        allowDecimal: true,
+    },
+    {
+        key: "max_flags_per_request",
+        label: "Max flags per request",
+        description: "Extra flags in a submission are ignored",
+        min: 1,
+    },
+    {
+        key: "submission_timeout",
+        label: "Submission rate limit (s)",
+        description: "0 disables the limit",
+        min: 0,
+        step: 0.01,
+        decimalScale: 3,
+        allowDecimal: true,
+    },
+    {
+        key: "grace_time",
+        label: "Grace time (s)",
+        description: "Network locked before the start",
+        min: 0,
+    },
+    {
+        key: "checker_timeout",
+        label: "Checker timeout (s)",
+        description: "How long a single check may take",
+        min: 5,
+    },
+];
+
+export const SettingsPanel = ({ settings }: { settings: AdminSettings }) => {
+    // Only what was typed here: everything else keeps following the server, and
+    // is never sent back over a change somebody else just made.
+    const [draft, setDraft] = useState<Partial<Record<NumberKey, number | string>>>({});
+    const [endTime, setEndTime] = useState<string | null>(null);
+
+    const current = (key: NumberKey) => settings[key] ?? 0;
+
+    const changes: Record<string, unknown> = {};
+    for (const { key } of NUMBERS) {
+        const value = draft[key] ?? "";
+        if (value === "" || Number(value) === current(key)) continue;
+        if (key === "submission_timeout" && Number(value) === 0)
+            changes.clear_submission_timeout = true;
+        else changes[key] = Number(value);
+    }
+    if (endTime !== null && endTime !== toLocalInput(settings.end_time)) {
+        if (endTime) changes.end_time = fromLocalInput(endTime);
+        else changes.clear_end_time = true;
+    }
+
+    const save = useAdminMutation(async () => {
+        await adminSend("/settings", "PATCH", changes);
+        setDraft({});
+        setEndTime(null);
+    });
 
     return (
         <Stack gap="lg">
@@ -54,95 +117,32 @@ export const SettingsPanel = ({ settings }: { settings: AdminSettings }) => {
             <Card withBorder padding="md">
                 <Title order={4}>Game settings</Title>
                 <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} mt="md">
-                    <NumberInput
-                        label="Tick time (s)"
-                        description="Length of one round, applied from the next one"
-                        value={tick}
-                        onChange={setTick}
-                        min={5}
-                    />
-                    <NumberInput
-                        label="Flag expiration (ticks)"
-                        description="How many rounds a flag stays worth points"
-                        value={expire}
-                        onChange={setExpire}
-                        min={1}
-                    />
-                    <NumberInput
-                        label="Initial service score"
-                        description="Only affects services added from now on"
-                        value={initial}
-                        onChange={setInitial}
-                        min={1}
-                    />
-                    <NumberInput
-                        label="Max flags per request"
-                        description="Extra flags in a submission are ignored"
-                        value={maxFlags}
-                        onChange={setMaxFlags}
-                        min={1}
-                    />
-                    <NumberInput
-                        label="Submission rate limit (s)"
-                        description="0 disables the limit"
-                        value={timeout}
-                        onChange={setTimeoutValue}
-                        min={0}
-                        step={0.01}
-                        decimalScale={3}
-                    />
-                    <NumberInput
-                        label="Grace time (s)"
-                        description="Network locked before the start"
-                        value={grace}
-                        onChange={setGrace}
-                        min={0}
-                    />
-                    <NumberInput
-                        label="Checker timeout (s)"
-                        description="How long a single check may take"
-                        value={checkerTimeout}
-                        onChange={setCheckerTimeout}
-                        min={5}
-                    />
+                    {NUMBERS.map(({ key, ...props }) => (
+                        <NumberInput
+                            key={key}
+                            allowDecimal={false}
+                            {...props}
+                            value={draft[key] ?? current(key)}
+                            onChange={(value) => setDraft({ ...draft, [key]: value })}
+                        />
+                    ))}
                     <TextInput
                         type="datetime-local"
                         label="End time"
                         description="Empty means the game never ends on its own"
-                        value={endTime}
-                        onChange={(event) =>
-                            setEndTime(event.currentTarget.value)
-                        }
+                        value={endTime ?? toLocalInput(settings.end_time)}
+                        onChange={(event) => setEndTime(event.currentTarget.value)}
                     />
                 </SimpleGrid>
                 <Group mt="md">
                     <Button
                         loading={save.isPending}
-                        onClick={() =>
-                            save.mutate({
-                                tick_time: Number(tick),
-                                flag_expire_ticks: Number(expire),
-                                initial_service_score: Number(initial),
-                                max_flags_per_request: Number(maxFlags),
-                                grace_time: Number(grace),
-                                checker_timeout: Number(checkerTimeout),
-                                ...(Number(timeout) > 0
-                                    ? { submission_timeout: Number(timeout) }
-                                    : { clear_submission_timeout: true }),
-                                ...(endTime
-                                    ? { end_time: fromLocalInput(endTime) }
-                                    : { clear_end_time: true }),
-                            })
-                        }
+                        disabled={Object.keys(changes).length === 0}
+                        onClick={() => save.mutate()}
                     >
                         Save settings
                     </Button>
-                    {save.isError && (
-                        <Text c="red" size="sm">
-                            {(save.error as Error).message}
-                        </Text>
-                    )}
-                    {save.isSuccess && (
+                    {save.isSuccess && Object.keys(changes).length === 0 && (
                         <Text c="green" size="sm">
                             Saved
                         </Text>
@@ -154,12 +154,12 @@ export const SettingsPanel = ({ settings }: { settings: AdminSettings }) => {
                 <Title order={4}>Read only</Title>
                 <Text size="sm" c="dimmed">
                     Start time: {settings.start_time ?? "-"} · flag format:{" "}
-                    <code>{settings.flag_regex}</code>
+                    <Code>{settings.flag_regex}</Code>
                 </Text>
                 <Text size="sm" c="dimmed">
                     Teams, services, VM sizing and the WireGuard topology are
                     part of the infrastructure: change them in config.json and
-                    redeploy with <code>./run.py deploy</code>.
+                    redeploy with <Code>./run.py deploy</Code>.
                 </Text>
             </Card>
         </Stack>

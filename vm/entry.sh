@@ -14,49 +14,47 @@ if ! grep -q "# Extra Hosts DON'T REMOVE" /etc/hosts; then
     fi
 fi
 
+has_compose() {
+    [[ -f "$1/compose.yml" || -f "$1/compose.yaml" || -f "$1/docker-compose.yml" || -f "$1/docker-compose.yaml" ]]
+}
+
+wait_docker() {
+    until docker ps > /dev/null 2>&1; do
+        sleep 1
+    done
+}
+
 if [[ "$1" == "prebuild" ]]; then
     /usr/lib/systemd/systemd-binfmt
     dockerd > /var/log/dockerd.log 2>&1 &
-    while [[ ! $(docker ps 2> /dev/null) ]]; do
-        sleep 1
-    done
-    # Only with this for loop we can exit internally from the loop
-    for path in $(find /root/ -maxdepth 1 -mindepth 1 -type d); do
-        if [[ -f "$path/compose.yml" || -f "$path/compose.yaml" || -f "$path/docker-compose.yml" || -f "$path/docker-compose.yaml" ]]; then
-            cd $path
-            echo "Building $path"
-            docker compose build
-            EXITCODE=$?
-            echo "Build of $path exited with $EXITCODE"
-            if [[ "$EXITCODE" != 0 ]]; then
-                echo "Failed to build $path"
-                exit $EXITCODE
-            fi
+    wait_docker
+    for path in /root/*/; do
+        has_compose "$path" || continue
+        echo "Building $path"
+        cd "$path" && docker compose build
+        EXITCODE=$?
+        echo "Build of $path exited with $EXITCODE"
+        if [[ "$EXITCODE" != 0 ]]; then
+            echo "Failed to build $path"
+            exit $EXITCODE
         fi
     done
     echo "Prebuild execution done"
     exit 0
 fi
-if [[ "$1" == "entry" ]]; then
 
-    while [[ ! $(docker ps 2> /dev/null) ]]; do
-        sleep 1
-    done
-    
-    find /root/ -maxdepth 1 -mindepth 1 -type d -print0 | while read -d $'\0' path
-    do
-        if [[ -f "$path/compose.yml" || -f "$path/compose.yaml" || -f "$path/docker-compose.yml" || -f "$path/docker-compose.yaml" ]]; then
-            cd $path
-            if [[ -f "$path/predeploy.sh" ]]; then
-                echo "Executing predeploy.sh"
-                bash predeploy.sh
-            fi
-            docker compose up -d --build
+if [[ "$1" == "entry" ]]; then
+    wait_docker
+    for path in /root/*/; do
+        has_compose "$path" && cd "$path" || continue
+        if [[ -f predeploy.sh ]]; then
+            echo "Executing predeploy.sh"
+            bash predeploy.sh
         fi
+        docker compose up -d --build
     done
 
     tail -f /dev/null
-    
 fi
 
 # Pre Deploy script can be useful to run some commands before the deployment of the services

@@ -95,12 +95,11 @@ type Team struct {
 	Token         string `bun:",notnull"`
 	Image         string `bun:""`
 	Nop           bool   `bun:",notnull,default:false"`
-	// GameBanned rejects flag submissions and freezes the team on the scoreboard.
+	// GameBanned rejects the flags the team submits, and the ones stolen from it.
 	GameBanned bool `bun:",notnull,default:false"`
 	// NetworkBanned drops every packet coming from the team VPN subnet.
 	NetworkBanned bool      `bun:",notnull,default:false"`
 	BanReason     string    `bun:""`
-	Node          string    `bun:""`
 	UpdatedAt     time.Time `bun:",notnull,default:current_timestamp"`
 }
 
@@ -125,9 +124,8 @@ type Setting struct {
 	UpdatedAt     time.Time `bun:",notnull,default:current_timestamp"`
 }
 
-// CheckJob is one unit of work handed to a checker worker. Persisting it makes
-// the admin panel able to show what every worker is doing and lets the
-// scheduler recover jobs lost with a crashed worker.
+// CheckJob is one unit of work handed to a checker worker. Persisting it is
+// what lets the admin panel show what every worker is doing.
 type CheckJob struct {
 	bun.BaseModel `bun:"table:check_jobs,alias:job" json:"-"`
 	ID            int64      `bun:",pk,autoincrement" json:"id"`
@@ -147,31 +145,14 @@ type CheckJob struct {
 	DurationMs    int64      `bun:",notnull,default:0" json:"duration_ms"`
 }
 
-// WorkerNode is a checker runner (either the embedded one or a remote node).
-type WorkerNode struct {
-	bun.BaseModel `bun:"table:worker_nodes,alias:worker"`
-	ID            string    `bun:",pk"`
-	Name          string    `bun:",notnull"`
-	Address       string    `bun:""`
-	Capacity      int       `bun:",notnull,default:1"`
-	Embedded      bool      `bun:",notnull,default:false"`
-	Enabled       bool      `bun:",notnull,default:true"`
-	Running       int       `bun:",notnull,default:0"`
-	Completed     int64     `bun:",notnull,default:0"`
-	Failed        int64     `bun:",notnull,default:0"`
-	Version       string    `bun:""`
-	FirstSeen     time.Time `bun:",notnull,default:current_timestamp"`
-	LastSeen      time.Time `bun:",notnull,default:current_timestamp"`
-}
-
 // TrafficSample is one accounting window pushed by a router node.
 type TrafficSample struct {
 	bun.BaseModel `bun:"table:traffic_samples,alias:traffic"`
 	ID            int64     `bun:",pk,autoincrement"`
 	At            time.Time `bun:",notnull,default:current_timestamp"`
-	Round         int       `bun:",notnull,default:-1"`
+	Round         int       `bun:",notnull"`
 	Node          string    `bun:",notnull"`
-	// Kind is "vm" (traffic towards a team vulnbox) or "vpn" (player tunnel).
+	// Kind is who sent it: "vm" (a team vulnbox) or "vpn" (a player tunnel).
 	Kind    string `bun:",notnull"`
 	SrcTeam int    `bun:",notnull"`
 	DstTeam int    `bun:",notnull"`
@@ -189,7 +170,7 @@ type PeerSample struct {
 	bun.BaseModel `bun:"table:peer_samples,alias:peer"`
 	ID            int64     `bun:",pk,autoincrement"`
 	At            time.Time `bun:",notnull,default:current_timestamp"`
-	Round         int       `bun:",notnull,default:-1"`
+	Round         int       `bun:",notnull"`
 	Node          string    `bun:",notnull"`
 	// TeamID is -1 for the organizers' own profiles.
 	TeamID  int    `bun:",notnull"`
@@ -209,11 +190,11 @@ type SubmissionEvent struct {
 	bun.BaseModel `bun:"table:submission_events,alias:subev" json:"-"`
 	ID            int64     `bun:",pk,autoincrement" json:"id"`
 	At            time.Time `bun:",notnull,default:current_timestamp" json:"at"`
-	Round         int       `bun:",notnull,default:-1" json:"round"`
-	TeamID        int       `bun:",notnull,default:-1" json:"team_id"`
+	Round         int       `bun:",notnull" json:"round"`
+	TeamID        int       `bun:",notnull" json:"team_id"`
 	Team          string    `bun:",notnull" json:"team"`
 	// VictimID/Victim and Service are only known once the flag was recognised.
-	VictimID int    `bun:",notnull,default:-1" json:"victim_id"`
+	VictimID int    `bun:",notnull" json:"victim_id"`
 	Victim   string `bun:"" json:"victim"`
 	Service  string `bun:"" json:"service"`
 	Flag     string `bun:"" json:"flag"`
@@ -254,6 +235,6 @@ DB ENVIRONMENT VARIABLES
 START_TIME            - The time the game started
 ACTUAL_ROUND_EXPOSED  - The current round exposed in the APIs
 
-Runtime settings live in the `settings` table instead, see settings.go.
+Runtime settings live in the `settings` table instead, see state.go.
 
 */

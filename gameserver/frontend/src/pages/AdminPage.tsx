@@ -57,29 +57,23 @@ const NoAdminAccess = ({ ip }: { ip?: string }) => (
 
 export const AdminPage = () => {
     const access = useAdminAccess();
-    const overview = useAdminOverview();
+    const overview = useAdminOverview(access.data?.admin === true);
 
-    if (access.isLoading) {
+    if (access.data && !access.data.admin) return <NoAdminAccess ip={access.data.ip} />;
+    if (!access.data || !overview.data) {
+        // A failed refresh does not take away the panel already on screen.
+        const error = access.error ?? overview.error;
+        if (error) {
+            return (
+                <Alert color="red" title="Cannot load the admin panel">
+                    {error.message}
+                </Alert>
+            );
+        }
         return (
             <Center style={{ minHeight: "40vh" }}>
                 <Loader size="lg" color="cyan" />
             </Center>
-        );
-    }
-    if (!access.data?.admin) return <NoAdminAccess ip={access.data?.ip} />;
-
-    if (overview.isLoading) {
-        return (
-            <Center style={{ minHeight: "40vh" }}>
-                <Loader size="lg" color="cyan" />
-            </Center>
-        );
-    }
-    if (overview.isError || !overview.data) {
-        return (
-            <Alert color="red" title="Cannot load the admin panel">
-                {(overview.error as Error)?.message ?? "Unknown error"}
-            </Alert>
         );
     }
 

@@ -1,3 +1,9 @@
+const API_URL = import.meta.env.DEV ? "http://localhost:4040/api" : "/api"
+
+export type Session = {
+    token: string,
+    admin: boolean,
+}
 
 export type Team = {
     id: number,
@@ -6,8 +12,6 @@ export type Team = {
         pin: string,
         profile: number
     }[],
-    token: string,
-    nop: number,
 }
 
 export type UserTeam = {
@@ -15,151 +19,53 @@ export type UserTeam = {
     team_name: string,
     profile: number,
     token: string,
-    nop: boolean
 }
 
-export type PinResponse = {
-    pin: string,
-}
-
-export type LoginInfo = {
-    access_token: string
-}
-
-const getUrl = (path: string) => {
-    const prefix = import.meta.env.DEV ? "http://localhost:4040/api" : "/api"
-    return prefix + path
-}
-
-export const getToken = () => {
-    return JSON.parse(localStorage.getItem('access_token')??"null");
-}
-
-export const setToken = (token: string) => {
-    localStorage.setItem('access_token', JSON.stringify(token));
-}
-
-export const setIsAdmin = (isAdmin: boolean) => {
-    localStorage.setItem('is_admin', JSON.stringify(isAdmin));
-}
-
-export const getIsAdmin = () => {
-    return JSON.parse(localStorage.getItem('is_admin')??"false");
-}
-
-const checkUnauthorized = (response: Response) => {
-    if (response.status === 401) {
-        localStorage.removeItem('access_token');
-        location.href = '/user';
-        throw 'Session expired. Please login again.';
-    }
-    if (response.status === 422) {
-        localStorage.removeItem('access_token');
-        location.href = '/user';
-        throw 'Invalid Login. Please try again.';
+/** An error with a message that can be shown to the user as it is. */
+export class ApiError extends Error {
+    constructor(message: string, readonly status?: number) {
+        super(message);
     }
 }
 
-export const fetchTeams = async () => {
-    const response = await fetch(getUrl('/admin/teams'), {
-        headers: {
-            'Authorization': `Bearer ${getToken()}`,
-        },
-    }).catch(err => {
-        console.error(err);
-        throw 'Network error. Please try again.';
+const request = async (path: string, options?: RequestInit) => {
+    const response = await fetch(API_URL + path, options).catch(() => {
+        throw new ApiError('Network error. Please try again.');
     });
-
-    if (response.ok) {
-        return (await response.json()) as Team[];
-    } else {
-        checkUnauthorized(response);
-        const errorText = await response.text();
-        throw errorText;
+    if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new ApiError(body?.msg ?? `The server answered with an error (${response.status}).`, response.status);
     }
-};
-
-export const fetchUserTeam = async () => {
-    const response = await fetch(getUrl('/user/team'), {
-        headers: {
-            'Authorization': `Bearer ${getToken()}`,
-        },
-    }).catch(err => {
-        console.error(err);
-        throw 'Network error. Please try again.';
-    });
-
-    if (response.ok) {
-        return (await response.json()) as UserTeam;
-    } else {
-        checkUnauthorized(response);
-        const errorText = await response.text();
-        throw errorText;
-    }
+    return response;
 }
 
-export const adminLogin = async (token: string) => {
-    const response = await fetch(getUrl('/admin/login'), {
+const login = (admin: boolean, field: string) => async (value: string): Promise<Session> => {
+    const response = await request(admin ? '/admin/login' : '/user/login', {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ token }),
-    }).catch(err => {
-        console.error(err);
-        throw 'Network error. Please try again.';
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [field]: value }),
     });
-
-    if (response.ok) {
-        const data = (await response.json()) as LoginInfo;
-        setToken(data.access_token);
-        setIsAdmin(true);
-        return data;
-    } else {
-        const result = await response.json();
-        throw result.msg || 'Login failed. Please try again.';
-    }
+    return { token: (await response.json()).access_token, admin };
 }
 
-export const userLogin = async (pin: string) => {
-    const response = await fetch(getUrl('/user/login'), {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ pin }),
-    }).catch(err => {
-        console.error(err);
-        throw 'Network error. Please try again.';
-    });
+export const adminLogin = login(true, 'token');
+export const userLogin = login(false, 'pin');
 
-    if (response.ok) {
-        const data = (await response.json()) as LoginInfo;
-        setToken(data.access_token);
-        setIsAdmin(false);
-        return data;
-    } else {
-        const result = await response.json();
-        throw result.msg || 'Invalid PIN. Please try again.';
-    }
-}
+const authorized = (path: string, token: string) =>
+    request(path, { headers: { 'Authorization': `Bearer ${token}` } });
 
-export const downloadConfig = async (fn: string = "profile.conf") => {
-    const response = await fetch(getUrl('/user/download_config/'), {
-        headers: { 'Authorization': `Bearer ${getToken()}` },
-    });
-    if (response.ok) {
-        const blob = await response.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        response
-        a.href = url;
-        a.download = fn;
-        a.click();
-        return true;
-    } else {
-        checkUnauthorized(response);
-        const data = await response.json();
-        throw data.msg || 'Download failed. Please try again.';
-    }
+export const fetchTeams = async (token: string): Promise<Team[]> =>
+    (await authorized('/admin/teams', token)).json();
+
+export const fetchUserTeam = async (token: string): Promise<UserTeam> =>
+    (await authorized('/user/team', token)).json();
+
+export const downloadConfig = async (token: string, fileName: string) => {
+    const response = await authorized('/user/download_config/', token);
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.click();
+    URL.revokeObjectURL(url);
 }

@@ -127,7 +127,6 @@ func InitDB() {
 		(*Service)(nil),
 		(*Setting)(nil),
 		(*CheckJob)(nil),
-		(*WorkerNode)(nil),
 		(*TrafficSample)(nil),
 		(*SubmissionEvent)(nil),
 		(*PeerSample)(nil),
@@ -186,7 +185,7 @@ func InitDB() {
 		CREATE INDEX IF NOT EXISTS idx_peer_samples_address ON peer_samples(address);
 	`)
 	if err != nil {
-		log.Fatalf("Error creating indexs: %v", err)
+		log.Fatalf("Error creating indexes: %v", err)
 	}
 
 }

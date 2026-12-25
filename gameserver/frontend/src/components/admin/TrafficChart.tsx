@@ -2,18 +2,18 @@ import { AreaChart, BarChart, LineChart } from "@mantine/charts";
 import { Group, SegmentedControl, Text } from "@mantine/core";
 import { useMemo } from "react";
 import { TrafficPoint } from "../../scripts/admin";
-import { hashedColor } from "../../scripts/utils";
+import { seriesColor } from "../../scripts/utils";
 
 export type TrafficMetric = "bytes" | "packets" | "conns";
 export type TrafficShape = "stacked" | "area" | "bar" | "line";
 
-export const METRICS = [
+const METRICS = [
     { value: "bytes", label: "Traffic" },
     { value: "packets", label: "Packets" },
     { value: "conns", label: "Connections" },
 ];
 
-export const SHAPES = [
+const SHAPES = [
     { value: "stacked", label: "Stacked" },
     { value: "area", label: "Area" },
     { value: "bar", label: "Bars" },
@@ -81,12 +81,11 @@ export const TrafficChart = ({
         const rows = [...buckets.entries()]
             .sort((a, b) => a[0].localeCompare(b[0]))
             .map(([, row]) => {
-                if (scale.divisor === 1) return row;
+                // A team with nothing to show in a bucket moved nothing: left
+                // out, the chart would draw a line over the gap instead.
                 const scaled: Record<string, number | string> = { at: row.at };
-                for (const [key, value] of Object.entries(row)) {
-                    if (key !== "at")
-                        scaled[key] = Number(value) / scale.divisor;
-                }
+                for (const team of teams)
+                    scaled[`t${team}`] = Number(row[`t${team}`] ?? 0) / scale.divisor;
                 return scaled;
             });
 
@@ -99,7 +98,7 @@ export const TrafficChart = ({
                 .map((team) => ({
                     name: `t${team}`,
                     label: teamName(team),
-                    color: hashedColor(String(team)),
+                    color: seriesColor(team),
                 })),
         };
     }, [points, metric, teamName]);

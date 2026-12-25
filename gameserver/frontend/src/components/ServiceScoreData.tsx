@@ -1,112 +1,153 @@
-import { Box, Code, Divider, Space, Tooltip, Text } from "@mantine/core";
-import { TeamServiceScore } from "../scripts/query";
-import { ImTarget } from "react-icons/im";
-import { FaCircle, FaGlobe, FaPlug, FaPlus, FaWrench } from "react-icons/fa6";
-import { FaSearch, FaShieldAlt } from "react-icons/fa";
-import { IoSpeedometer } from "react-icons/io5";
+import { Box, Code, Divider, Space, Text, Tooltip } from "@mantine/core";
 import { modals } from "@mantine/modals";
-import { FaStar } from "react-icons/fa";
+import { ReactNode } from "react";
+import { FaSearch, FaShieldAlt, FaStar } from "react-icons/fa";
+import { FaCircle, FaGlobe, FaPlug, FaPlus, FaWrench } from "react-icons/fa6";
+import { ImTarget } from "react-icons/im";
+import { IoSpeedometer } from "react-icons/io5";
+import { TeamServiceScore } from "../scripts/query";
 import { DiffArrow } from "./DiffArrow";
 
-
 // Checker status codes, mirroring the constants in gameserver/src/checkers.go.
-const CHECK_OK = 101
-const CHECK_NOT_RUN = 100 // nothing to verify: not a pass, not a failure
+const CHECK_OK = 101;
+// A check that never ran (0 is no round played yet): not a pass, not a failure.
+const notRun = (status: number) => status === 0 || status === 100;
+
+const checkColor = (status: number) =>
+    notRun(status) ? "gray" : status === CHECK_OK ? "green" : "red";
+
+/** A number with its sign, and nothing in front of a zero. */
+const signed = (value: number, digits = 0) =>
+    (value > 0 ? "+" : "") + value.toFixed(digits);
+const lost = (flags: number) => (flags === 0 ? "0" : `-${flags}`);
+
+const Row = ({ icon, diff, children }: { icon: ReactNode; diff: ReactNode; children: ReactNode }) => (
+    <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
+        <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
+            {icon}
+            <Space w="xs" />
+            {children}
+        </Box>
+        {diff}
+    </Box>
+);
+
+/** One of the three lights of the checker: hover for the message, click for all of it. */
+const CheckLight = ({
+    name,
+    service,
+    status,
+    message,
+    radius,
+    children,
+}: {
+    name: string;
+    service: string;
+    status: number;
+    message: string;
+    radius?: string;
+    children: ReactNode;
+}) => (
+    <Tooltip
+        label={message ? `${name}: ${message.substring(0, 150)}` : name}
+        position="top"
+        withArrow
+        color={checkColor(status)}
+    >
+        <Box
+            py={4}
+            px={10}
+            className="center-flex"
+            style={{ backgroundColor: checkColor(status), borderRadius: radius, cursor: message ? "pointer" : undefined }}
+            onClick={() =>
+                message &&
+                modals.open({
+                    title: `${name} on ${service}`,
+                    children: <Code block>{message}</Code>,
+                    size: "lg",
+                    centered: true,
+                })
+            }
+        >
+            {children}
+        </Box>
+    </Tooltip>
+);
 
 export const ServiceScoreData = ({ score }: { score?: TeamServiceScore }) => {
+    if (!score) return null;
 
-    if (!score) return <></>
+    const checks = [score.sla_check, score.put_flag, score.get_flag];
+    const sla = checks.every(notRun)
+        ? "gray"
+        : checks.every((status) => status === CHECK_OK || notRun(status))
+          ? "green"
+          : "red";
 
-    // A check that never ran (no flag to look for yet) does not bring the
-    // service down, but it is not a green light either: it stays grey.
-    const isUp = (status: number) => status == CHECK_OK || status == CHECK_NOT_RUN
-    const slaOk = isUp(score.sla_check) && isUp(score.get_flag) && isUp(score.put_flag)
-    const slaUnknown = score.sla_check == 0 && score.get_flag == 0 && score.put_flag == 0
-    const checkColor = (status: number) =>
-        slaUnknown || status == CHECK_NOT_RUN ? "gray" : status == CHECK_OK ? "green" : "red"
-
-    const showDetailModal = (title:string, msg:string) => {
-        modals.open({
-            title: title,
-            children: (<Code block>{msg}</Code>),
-            size: "lg",
-            centered: true
-        });
-    }
-
-    return <>
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
-                <FaGlobe size={16} /><Space w="xs" /><Text>{score.final_score.toFixed(2)}</Text>
-            </Box>
-            <DiffArrow diff={score.diff_final_score} />
-        </Box>
-        <Divider my={6} />
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
-                <FaStar size={16} /><Space w="xs" /><Text>{score.score.toFixed(2)}</Text>
-            </Box>
-            <DiffArrow diff={score.diff_score} />
-        </Box>
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
-                <ImTarget size={16} /><Space w="xs" /> <Text>{score.offensive_points==0?"":"+"}{score.offensive_points.toFixed(2)} ({score.stolen_flags==0?"":"+"}{score.stolen_flags})</Text>
-            </Box>
-            <DiffArrow diff={score.diff_offensive_points} text={`${score.diff_offensive_points==0?"":"+"}${score.diff_offensive_points.toFixed(2)} (${score.diff_stolen_flags==0?"":"+"}${score.diff_stolen_flags})`} />
-        </Box>
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
-                <FaShieldAlt size={16} /><Space w="xs" /> <Text>{score.defensive_points.toFixed(2)} ({score.lost_flags==0?"":"-"}{score.lost_flags})</Text>
-            </Box>
-            <DiffArrow diff={score.diff_defensive_points} text={`${score.diff_defensive_points.toFixed(2)} (${score.diff_lost_flags==0?"":"-"}${score.diff_lost_flags})`} />
-        </Box>
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }} pr="xl">
-                <IoSpeedometer size={16} /><Space w="xs" /><Text>{(score.sla*100).toFixed(2)}%</Text><Space w="xs" />
-                <Tooltip label={`Rounds up ${score.ticks_up}/${score.ticks_down+score.ticks_up}`} position="top" withArrow>
+    return (
+        <>
+            <Row icon={<FaGlobe size={16} />} diff={<DiffArrow diff={score.diff_final_score} />}>
+                <Text>{score.final_score.toFixed(2)}</Text>
+            </Row>
+            <Divider my={6} />
+            <Row icon={<FaStar size={16} />} diff={<DiffArrow diff={score.diff_score} />}>
+                <Text>{score.score.toFixed(2)}</Text>
+            </Row>
+            <Row
+                icon={<ImTarget size={16} />}
+                diff={
+                    <DiffArrow
+                        diff={score.diff_offensive_points}
+                        text={`${signed(score.diff_offensive_points, 2)} (${signed(score.diff_stolen_flags)})`}
+                    />
+                }
+            >
+                <Text>
+                    {signed(score.offensive_points, 2)} ({signed(score.stolen_flags)})
+                </Text>
+            </Row>
+            <Row
+                icon={<FaShieldAlt size={16} />}
+                diff={
+                    <DiffArrow
+                        diff={score.diff_defensive_points}
+                        text={`${score.diff_defensive_points.toFixed(2)} (${lost(score.diff_lost_flags)})`}
+                    />
+                }
+            >
+                <Text>
+                    {score.defensive_points.toFixed(2)} ({lost(score.lost_flags)})
+                </Text>
+            </Row>
+            <Row
+                icon={<IoSpeedometer size={16} />}
+                diff={<DiffArrow diff={Math.round(score.diff_sla * 10000) / 100} />}
+            >
+                <Text>{(score.sla * 100).toFixed(2)}%</Text>
+                <Space w="xs" />
+                <Tooltip
+                    label={`Rounds up ${score.ticks_up}/${score.ticks_down + score.ticks_up}`}
+                    position="top"
+                    withArrow
+                >
                     <Box>
-                        <FaCircle size={16} style={{ color: slaOk ? "green" : slaUnknown ? "gray" : "red" }} />
+                        <FaCircle size={16} style={{ color: sla }} />
                     </Box>
                 </Tooltip>
-            </Box>
-            <DiffArrow diff={Math.round(score.diff_sla*10000)/100} />
-        </Box>
-        <Box display="flex" style={{ alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-            <Box display="flex" style={{ alignItems: "center", textWrap: "nowrap" }}>
-                <FaWrench size={16} /><Space w="xs" />
-                <Box p={3} className="center-flex" style={{ borderRadius: "100px" }}>
-                    <Tooltip label={slaUnknown?"SLA CHECK":"SLA CHECK: "+score.sla_check_msg.substring(0,150)} position="top" withArrow color={checkColor(score.sla_check)}>
-                        <Box
-                            py={4} px={10}
-                            style={{ backgroundColor: checkColor(score.sla_check), borderTopLeftRadius: 6, borderBottomLeftRadius: 6 }}
-                            className="center-flex"
-                            onClick={slaUnknown ? ()=>{}:()=>showDetailModal(`SLA CHECK on ${score.service}`, score.sla_check_msg)}
-                        >
-                            <FaPlug size={14}/>
-                        </Box>
-                    </Tooltip>
-                    <Tooltip label={slaUnknown?"PUT FLAG":"PUT FLAG: "+score.put_flag_msg.substring(0,150)} position="top" withArrow color={checkColor(score.put_flag)}>
-                        <Box
-                            py={4} px={10}
-                            style={{ backgroundColor: checkColor(score.put_flag)}}
-                            className="center-flex"
-                            onClick={slaUnknown ? ()=>{}:()=>showDetailModal(`PUT FLAG on ${score.service}`, score.put_flag_msg)}
-                        >
-                            <FaPlus size={14} />
-                        </Box> 
-                    </Tooltip>
-                    <Tooltip label={slaUnknown?"GET FLAG":"GET FLAG: "+score.get_flag_msg.substring(0,150)} position="top" withArrow color={checkColor(score.get_flag)}>
-                        <Box
-                            py={4} px={12}
-                            style={{ backgroundColor: checkColor(score.get_flag), borderTopRightRadius: 6, borderBottomRightRadius: 6 }}
-                            className="center-flex"
-                            onClick={slaUnknown ? ()=>{}:()=>showDetailModal(`GET FLAG on ${score.service}`, score.get_flag_msg)}
-                        >
-                            <FaSearch size={14} />
-                        </Box>
-                    </Tooltip>
+            </Row>
+            <Row icon={<FaWrench size={16} />} diff={null}>
+                <Box p={3} className="center-flex">
+                    <CheckLight name="SLA CHECK" service={score.service} status={score.sla_check} message={score.sla_check_msg} radius="6px 0 0 6px">
+                        <FaPlug size={14} />
+                    </CheckLight>
+                    <CheckLight name="PUT FLAG" service={score.service} status={score.put_flag} message={score.put_flag_msg}>
+                        <FaPlus size={14} />
+                    </CheckLight>
+                    <CheckLight name="GET FLAG" service={score.service} status={score.get_flag} message={score.get_flag_msg} radius="0 6px 6px 0">
+                        <FaSearch size={14} />
+                    </CheckLight>
                 </Box>
-            </Box>
-        </Box>
-    </>
-}
+            </Row>
+        </>
+    );
+};

@@ -1,92 +1,49 @@
 #!/usr/bin/env python3
 
 import random
-import string
-import requests
-import names
+
 import checklib
-from store_utils import *
-
-data = checklib.get_data()
-action = data["action"]
-service_addr = data["host"]
-
-
-def random_psw():
-    return "".join(random.choices(string.ascii_letters + string.digits, k=24))
+import names
+from store_utils import (
+    donate_user, login_user, logout_user, random_string, register_user, token_login, user_info,
+)
 
 
 def check_sla():
-    username = random_psw()
-    password = random_psw()
+    username = random_string()
     email = names.email_gen()
-    user = register_user(username, password, email)
+    user = register_user(username, random_string(), email)
 
-    test_donation = random.randint(1, 100)
-
-    donate_user(test_donation)
+    donation = random.randint(1, 100)
+    donate_user(donation)
 
     updated_user = user_info()
-
-    if updated_user["wallet"] != user["wallet"] - test_donation:
+    if updated_user["wallet"] != user["wallet"] - donation:
         checklib.quit(checklib.Status.ERROR, "Wallet not updated correctly")
-
     if updated_user["username"] != username or updated_user["email"] != email:
         checklib.quit(checklib.Status.ERROR, "User data mismatch")
 
     logout_user()
-
     token_login(user["token"])
 
-    checklib.quit(checklib.Status.OK)
 
-
-def put_flag():
-    flag = data["flag"]
-
-    username = random_psw()
-    password = random_psw()
-    email = flag
-    flag_user = register_user(username, password, email)
-    flag_user["password"] = password
-
-    checklib.save_flag_data(flag, flag_user)
+def put_flag(flag):
+    username = random_string()
+    password = random_string()
+    user = register_user(username, password, flag)
+    checklib.save_flag_data(flag, {**user, "password": password})
     checklib.post_flag_id({"username": username})
 
-    checklib.quit(checklib.Status.OK)
 
-
-def get_flag():
-    flag = data["flag"]
+def get_flag(flag):
     user = checklib.get_flag_data(flag)
 
-    user_data = login_user(user["username"], user["password"])
-    if user_data["email"] != flag:
+    if login_user(user["username"], user["password"])["email"] != flag:
         checklib.quit(checklib.Status.ERROR, "Flag mismatch")
-
     logout_user()
-
-    user_data = token_login(user["token"])
-
-    if user_data["email"] != flag:
+    if token_login(user["token"])["email"] != flag:
         checklib.quit(checklib.Status.ERROR, "Flag mismatch")
-
-    checklib.quit(checklib.Status.OK)
-
-
-def main():
-    try:
-        if action == checklib.Action.CHECK_SLA.name:
-            check_sla()
-        elif action == checklib.Action.PUT_FLAG.name:
-            put_flag()
-        elif action == checklib.Action.GET_FLAG.name:
-            get_flag()
-    except (requests.RequestException, requests.HTTPError) as e:
-        checklib.quit(checklib.Status.DOWN, "Request error", str(e))
-    except KeyError:
-        checklib.quit(checklib.Status.ERROR, "Unexpected response")
 
 
 if __name__ == "__main__":
-    main()
+    checklib.run(check_sla, put_flag, get_flag)

@@ -35,19 +35,12 @@ type apiCache struct {
 	mutex       sync.RWMutex
 }
 
-// begin marks the start of a render; pass what it returns to update.
-func (c *apiCache) begin() uint64 {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	return c.generation
-}
-
 var (
 	scoreboardCache = &apiCache{}
 	chartCache      = &apiCache{}
 	statusCache     = &apiCache{}
-	teamCaches      = make(map[string]*apiCache)
-	teamCachesMutex sync.RWMutex
+	teamCaches      = make(map[int]*apiCache)
+	teamCachesMutex sync.Mutex
 )
 
 func invalidateAllCaches() {
@@ -72,10 +65,33 @@ func (c *apiCache) invalidate() {
 	c.mutex.Unlock()
 }
 
-func (c *apiCache) isValid(currentRound int) bool {
+// serve answers with the cached response, rendering it first if this is the first
+// request since the round changed. Data and generation are read together: an
+// invalidation in between must not leave us with an empty body.
+func (c *apiCache) serve(w http.ResponseWriter, round int, render func() (interface{}, error)) {
 	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	return c.round == currentRound && c.data != nil && time.Since(c.lastUpdated) < 60*time.Second
+	data, generation := c.data, c.generation
+	fresh := data != nil && c.round == round && time.Since(c.lastUpdated) < 60*time.Second
+	c.mutex.RUnlock()
+
+	outcome := "HIT"
+	if !fresh {
+		outcome = "MISS"
+		response, err := render()
+		if err == nil {
+			data, err = json.Marshal(response)
+		}
+		if err != nil {
+			log.Errorf("Error rendering an API response: %v", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		c.update(data, round, generation)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", outcome)
+	w.Write(data)
 }
 
 func (c *apiCache) update(data []byte, round int, generation uint64) {
@@ -87,14 +103,6 @@ func (c *apiCache) update(data []byte, round int, generation uint64) {
 	c.data = data
 	c.round = round
 	c.lastUpdated = time.Now()
-}
-
-func (c *apiCache) serve(w http.ResponseWriter) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache", "HIT")
-	w.Write(c.data)
 }
 
 type ServiceRoundStatus struct {
@@ -164,13 +172,6 @@ func scoreRound(currentRound int) (round int, frozen bool) {
 
 // roundIndex holds every status row of one round, grouped by team and service.
 type roundIndex map[string]map[string]*db.StatusHistory
-
-func (r roundIndex) get(team string) map[string]*db.StatusHistory {
-	if r == nil {
-		return nil
-	}
-	return r[team]
-}
 
 // fetchRounds loads a handful of rounds in a single query. Querying one round
 // per team turns into hundreds of round trips on a real competition.
@@ -289,8 +290,9 @@ func buildTeamRound(
 		liveRow := live[name]
 		scoreRow := score[name]
 		if scoreRow == nil {
-			// The service did not exist yet at the freeze round.
-			scoreRow = liveRow
+			// The service did not exist yet at the freeze round. Its live row
+			// would show exactly what the freeze is there to hide.
+			scoreRow = &db.StatusHistory{}
 		}
 		entry := makeServiceStatus(liveRow, livePrev[name], scoreRow, scorePrev[name], gs.ServiceWeight(name))
 		result.Services = append(result.Services, entry)
@@ -307,49 +309,32 @@ func handleScoreboard(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, ScoreboardAPIResponse{Round: 0, Scores: make([]TeamRoundStatus, 0)})
 		return
 	}
-	generation := scoreboardCache.begin()
-	if scoreboardCache.isValid(round) {
-		scoreboardCache.serve(w)
-		return
-	}
+	scoreboardCache.serve(w, round, func() (interface{}, error) {
+		frozenRound, frozen := scoreRound(round)
+		teams := gs.Teams()
 
-	frozenRound, frozen := scoreRound(round)
-	teams := gs.Teams()
+		rounds, err := fetchRounds(r.Context(), []int{round, round - 1, frozenRound, frozenRound - 1})
+		if err != nil {
+			return nil, err
+		}
 
-	rounds, err := fetchRounds(r.Context(), []int{round, round - 1, frozenRound, frozenRound - 1})
-	if err != nil {
-		log.Errorf("Error fetching scoreboard rounds: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	response := ScoreboardAPIResponse{
-		Round:       uint(round),
-		Frozen:      frozen,
-		FreezeRound: frozenRound,
-		Scores:      make([]TeamRoundStatus, 0, len(teams)),
-	}
-	for _, team := range teams {
-		response.Scores = append(response.Scores, buildTeamRound(
-			team.IP,
-			rounds[round].get(team.IP),
-			rounds[round-1].get(team.IP),
-			rounds[frozenRound].get(team.IP),
-			rounds[frozenRound-1].get(team.IP),
-		))
-	}
-
-	jsonData, err := json.Marshal(response)
-	if err != nil {
-		log.Errorf("Error encoding response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	scoreboardCache.update(jsonData, round, generation)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache", "MISS")
-	w.Write(jsonData)
+		response := ScoreboardAPIResponse{
+			Round:       uint(round),
+			Frozen:      frozen,
+			FreezeRound: frozenRound,
+			Scores:      make([]TeamRoundStatus, 0, len(teams)),
+		}
+		for _, team := range teams {
+			response.Scores = append(response.Scores, buildTeamRound(
+				team.IP,
+				rounds[round][team.IP],
+				rounds[round-1][team.IP],
+				rounds[frozenRound][team.IP],
+				rounds[frozenRound-1][team.IP],
+			))
+		}
+		return response, nil
+	})
 }
 
 func handleChart(w http.ResponseWriter, r *http.Request) {
@@ -358,37 +343,27 @@ func handleChart(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, []ChartAPIResponse{})
 		return
 	}
-	generation := chartCache.begin()
-	if chartCache.isValid(round) {
-		chartCache.serve(w)
-		return
-	}
-	if len(gs.Teams()) == 0 {
-		writeJSON(w, []ChartAPIResponse{})
-		return
-	}
+	chartCache.serve(w, round, func() (interface{}, error) {
+		return buildChart(r.Context(), round)
+	})
+}
 
+func buildChart(ctx context.Context, round int) ([]ChartAPIResponse, error) {
 	// While frozen the chart stops at the freeze round, otherwise the ranking
 	// would leak through the curves.
 	lastRound, _ := scoreRound(round)
 
 	weights := make(map[string]float64)
-	for _, svc := range gs.Services() {
-		weight := svc.Weight
-		if weight <= 0 {
-			weight = 1
-		}
-		weights[svc.Name] = weight
+	for _, name := range gs.ServiceNames() {
+		weights[name] = gs.ServiceWeight(name)
 	}
 
 	rows := make([]db.StatusHistory, 0)
 	if err := conn.NewSelect().Model(&rows).
 		Column("round", "team", "service", "score", "sla").
 		Where("round <= ?", lastRound).
-		Order("round ASC").Scan(r.Context()); err != nil {
-		log.Errorf("Error fetching chart data: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
+		Order("round ASC").Scan(ctx); err != nil {
+		return nil, err
 	}
 
 	totals := make([]map[string]float64, lastRound+1)
@@ -421,17 +396,7 @@ func handleChart(w http.ResponseWriter, r *http.Request) {
 		response = append(response, ChartAPIResponse{Round: uint(i), Scores: scores})
 	}
 
-	jsonData, err := json.Marshal(response)
-	if err != nil {
-		log.Errorf("Error encoding response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	chartCache.update(jsonData, round, generation)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache", "MISS")
-	w.Write(jsonData)
+	return response, nil
 }
 
 func handleTeam(w http.ResponseWriter, r *http.Request) {
@@ -451,58 +416,37 @@ func handleTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	teamCacheKey := strconv.Itoa(teamId)
 	teamCachesMutex.Lock()
-	cache, exists := teamCaches[teamCacheKey]
+	cache, exists := teamCaches[teamId]
 	if !exists {
 		cache = &apiCache{}
-		teamCaches[teamCacheKey] = cache
+		teamCaches[teamId] = cache
 	}
 	teamCachesMutex.Unlock()
 
-	generation := cache.begin()
-	if cache.isValid(round) {
-		cache.serve(w)
-		return
-	}
-
-	frozenRound, _ := scoreRound(round)
-	history, err := fetchTeamHistory(r.Context(), teamInfo.IP, round)
-	if err != nil {
-		log.Errorf("Error fetching scores for team %s: %v", teamInfo.IP, err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	response := make([]TeamAPIResponse, 0, round+1)
-	for i := 0; i <= round; i++ {
-		scoreAt := i
-		if i > frozenRound {
-			scoreAt = frozenRound
+	cache.serve(w, round, func() (interface{}, error) {
+		frozenRound, _ := scoreRound(round)
+		history, err := fetchTeamHistory(r.Context(), teamInfo.IP, round)
+		if err != nil {
+			return nil, err
 		}
-		response = append(response, TeamAPIResponse{
-			Round: uint(i),
-			Score: buildTeamRound(
-				teamInfo.IP,
-				history[i],
-				history[i-1],
-				history[scoreAt],
-				history[scoreAt-1],
-			),
-		})
-	}
-
-	jsonData, err := json.Marshal(response)
-	if err != nil {
-		log.Errorf("Error encoding response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	cache.update(jsonData, round, generation)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache", "MISS")
-	w.Write(jsonData)
+		response := make([]TeamAPIResponse, 0, round+1)
+		for i := 0; i <= round; i++ {
+			// Past the freeze both halves of the difference are the freeze
+			// round: nothing moves any more.
+			response = append(response, TeamAPIResponse{
+				Round: uint(i),
+				Score: buildTeamRound(
+					teamInfo.IP,
+					history[i],
+					history[i-1],
+					history[min(i, frozenRound)],
+					history[min(i-1, frozenRound)],
+				),
+			})
+		}
+		return response, nil
+	})
 }
 
 type TeamStatus struct {
@@ -544,12 +488,12 @@ type StatusAPIResponse struct {
 func handleStatus(w http.ResponseWriter, r *http.Request) {
 	round := db.GetExposedRound()
 
-	generation := statusCache.begin()
-	if statusCache.isValid(round) {
-		statusCache.serve(w)
-		return
-	}
+	statusCache.serve(w, round, func() (interface{}, error) {
+		return buildStatus(round), nil
+	})
+}
 
+func buildStatus(round int) StatusAPIResponse {
 	settings := gs.Settings()
 	teams := make([]TeamStatus, 0)
 	for _, team := range gs.Teams() {
@@ -567,25 +511,22 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 	for _, svc := range gs.Services() {
 		services = append(services, ServiceStatus{Name: svc.Name, Enabled: svc.Enabled, Weight: svc.Weight})
 	}
-
-	var endTime *string
-	if settings.EndTime != nil {
-		formatted := settings.EndTime.Format(time.RFC3339)
-		endTime = &formatted
+	format := func(at *time.Time) *string {
+		if at == nil {
+			return nil
+		}
+		formatted := at.Format(time.RFC3339)
+		return &formatted
 	}
-	var freezeAt *string
-	if settings.ScoreboardFreezeAt != nil {
-		formatted := settings.ScoreboardFreezeAt.Format(time.RFC3339)
-		freezeAt = &formatted
-	}
+	start := settings.startTime()
 
-	response := StatusAPIResponse{
+	return StatusAPIResponse{
 		Teams:               teams,
 		Services:            services,
-		StartTime:           gs.StartTime().Format(time.RFC3339),
-		StartGraceTime:      gs.StartTime().Add(-gs.GraceDuration()).Format(time.RFC3339),
-		EndTime:             endTime,
-		RoundLen:            uint(gs.RoundLen() / time.Second),
+		StartTime:           start.Format(time.RFC3339),
+		StartGraceTime:      start.Add(-time.Duration(settings.GraceTime) * time.Second).Format(time.RFC3339),
+		EndTime:             format(settings.EndTime),
+		RoundLen:            uint(settings.TickTime),
 		FlagExpireTicks:     uint(settings.FlagExpireTicks),
 		SubmitterFlagsLimit: uint(settings.MaxFlagsPerRequest),
 		SubmitterRateLimit:  settings.SubmissionTimeout,
@@ -593,23 +534,11 @@ func handleStatus(w http.ResponseWriter, r *http.Request) {
 		FlagRegex:           settings.FlagRegex,
 		InitServicePoints:   settings.InitialServiceScore,
 		ScoreboardFrozen:    settings.ScoreboardFrozen,
-		ScoreboardFreezeAt:  freezeAt,
+		ScoreboardFreezeAt:  format(settings.ScoreboardFreezeAt),
 		FreezeRound:         settings.ScoreboardFreezeRd,
 		GamePaused:          settings.GamePaused,
 		NetworkState:        gs.NetworkState(),
 	}
-
-	jsonData, err := json.Marshal(response)
-	if err != nil {
-		log.Errorf("Error encoding response: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	statusCache.update(jsonData, round, generation)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Cache", "MISS")
-	w.Write(jsonData)
 }
 
 // handleAnnouncements exposes the organizers' broadcast messages to everybody.

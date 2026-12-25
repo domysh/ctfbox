@@ -1,8 +1,10 @@
-import os
 import json
+import math
+import os
+import re
 import subprocess
 import sys
-from multiprocessing import Pool
+from concurrent.futures import ThreadPoolExecutor
 
 with open("/config.json") as f:
     config = json.load(f)
@@ -48,68 +50,17 @@ def run_shell(script: str) -> int:
     """Runs a snippet with bash: the helpers above need more than plain sh."""
     return subprocess.call(["bash", "-c", SHELL_PRELUDE + script])
 
-def convert_docker_ram_to_incus(docker_ram_limit):
-    """
-    Converts a Docker-style RAM limit string (e.g., "1g", "512m", "2Gi")
-    to an Incus-compatible limits.memory value in bytes (e.g., "1073741824").
-    This function can also be used for disk sizes if they follow the same Docker-style format.
 
-    Args:
-        docker_ram_limit (str): The RAM or disk limit string in Docker format.
-
-    Returns:
-        str: The corresponding value in bytes as a string.
-             Returns None if the input format is invalid.
-    """
-    if not isinstance(docker_ram_limit, str): # Basic type check
-        return None
-    docker_ram_limit = docker_ram_limit.strip().lower()
-    multiplier = 1
-    value_str = ""
-
-    if docker_ram_limit.endswith(('b', 'k', 'm', 'g', 't', 'p')):
-        value_str = docker_ram_limit[:-1]
-        unit = docker_ram_limit[-1:]
-        if unit == 'k':
-            multiplier = 1024
-        elif unit == 'm':
-            multiplier = 1024 * 1024
-        elif unit == 'g':
-            multiplier = 1024 * 1024 * 1024
-        elif unit == 't':
-            multiplier = 1024 * 1024 * 1024 * 1024
-        elif unit == 'p':
-            multiplier = 1024 * 1024 * 1024 * 1024 * 1024
-        # 'b' implies bytes, multiplier remains 1
-    elif docker_ram_limit.endswith(('ki', 'mi', 'gi', 'ti', 'pi')):
-        value_str = docker_ram_limit[:-2]
-        unit = docker_ram_limit[-2:]
-        if unit == 'ki':
-            multiplier = 1024
-        elif unit == 'mi':
-            multiplier = 1024 * 1024
-        elif unit == 'gi':
-            multiplier = 1024 * 1024 * 1024
-        elif unit == 'ti':
-            multiplier = 1024 * 1024 * 1024 * 1024
-        elif unit == 'pi':
-            multiplier = 1024 * 1024 * 1024 * 1024 * 1024
-    else:
-        # Check if it's a plain number (assume bytes)
-        if docker_ram_limit.isdigit():
-            value_str = docker_ram_limit
-            multiplier = 1
-        else:
-            return None # Invalid format if no recognized unit and not a plain number
-
-    if not value_str: # If value_str ended up empty (e.g. input was just "g")
-        return None
-
+def parse_size(option: str, value: str) -> int:
+    """Bytes in a Docker style size: "1g", "512m", "2Gi", "1.5gb", "1073741824"."""
+    match = re.fullmatch(r"([0-9.]+)\s*([kmgtp]?)i?b?", str(value).strip().lower())
     try:
-        value = int(value_str)
-        return str(value * multiplier)
-    except ValueError:
-        return None  # Invalid numeric value
+        exponent = " kmgtp".index(match[2] or " ")
+        return int(float(match[1]) * 1024**exponent)
+    except (TypeError, ValueError):
+        print(f"Error: Invalid format for {option}: {value}")
+        sys.exit(1)
+
 
 teams = config["teams"]
 # On a distributed deployment each VM node only builds the vulnboxes of the
@@ -120,26 +71,17 @@ if node_teams:
     teams = [team for team in teams if team["id"] in allowed_teams]
     print(f"This node hosts {len(teams)} team VMs: {sorted(allowed_teams)}")
 
-cpu_assigned = int(config["max_vm_cpus"])
-
-# Convert RAM limit to bytes for Incus
-ram_assigned_bytes = convert_docker_ram_to_incus(config["max_vm_mem"])
-if ram_assigned_bytes is None:
-    print(f"Error: Invalid format for max_vm_mem: {config['max_vm_mem']}")
-    exit(1)
-
-# Convert disk size (assuming same Docker-style format as RAM) to bytes for Incus
-disk_size_bytes = convert_docker_ram_to_incus(config.get("max_disk_size") or "30G")
-if disk_size_bytes is None:
-    print(f"Error: Invalid format for max_disk_size: {config['max_disk_size']}")
-    exit(1)
+# Incus only hands out whole CPUs
+cpu_assigned = max(1, math.ceil(float(config["max_vm_cpus"])))
+ram_assigned_bytes = parse_size("max_vm_mem", config["max_vm_mem"])
+disk_size_bytes = parse_size("max_disk_size", config.get("max_disk_size") or "30G")
 
 # A virtual machine gets a real block device of that size, so the pool backing
 # it needs a little room on top for its own metadata.
 POOL_OVERHEAD = 2 * 1024 * 1024 * 1024
-pool_size_bytes = int(disk_size_bytes) + (POOL_OVERHEAD if IS_VM else 0)
+pool_size_bytes = disk_size_bytes + (POOL_OVERHEAD if IS_VM else 0)
 
-if IS_VM and int(ram_assigned_bytes) < 512 * 1024 * 1024:
+if IS_VM and ram_assigned_bytes < 512 * 1024 * 1024:
     print(
         f"Warning: {config['max_vm_mem']} of memory is very little for a real VM, "
         "it may fail to boot. Raise max_vm_mem or use vm_mode 'incus'."
@@ -157,14 +99,12 @@ def create_base_vm():
     print(f"Creating the base {INSTANCE_TYPE} with optimized storage settings...")
     # A VM must be told how big its root disk is up front: the 10GiB default is
     # not enough for the services built by build.sh.
-    root_device = (
-        f"--device root,size={disk_size_bytes}" if IS_VM else ""
-    )
+    root_device = f"--device root,size={disk_size_bytes}" if IS_VM else ""
     base_vm_command = f"""
         # Launch the base instance with the base storage pool
         incus init images:ubuntu/noble base-vm {INIT_FLAGS} {root_device} || exit 1
 
-        incus start base-vm || ( incus info --show-log base-vm; exit 1 )
+        incus start base-vm || {{ incus info --show-log base-vm; exit 1; }}
 
         # Wait for systemd to finish booting (and, on a VM, for the incus agent
         # to come up: `incus exec` does not work before that).
@@ -189,11 +129,11 @@ def create_base_vm():
 
     if run_shell(base_vm_command) != 0:
         print(f"Error: Failed to create and configure the base {INSTANCE_TYPE}")
-        exit(1)
+        sys.exit(1)
 
     print(f"Base {INSTANCE_TYPE} created successfully and ready for cloning")
 
-def generate_customize_script(team_id: int, token: str):
+def create_box(team_id: int, token: str):
     """
     Clones the base instance into the box of one team, on its own storage pool.
     """
@@ -222,7 +162,7 @@ def generate_customize_script(team_id: int, token: str):
         incus config set vm{team_id} limits.memory={ram_assigned_bytes} || exit 1
         {resize_root}
 
-        incus start vm{team_id} || ( incus info --show-log vm{team_id}; exit 1 )
+        incus start vm{team_id} || {{ incus info --show-log vm{team_id}; exit 1; }}
 
         wait_ready vm{team_id} || exit 1
 
@@ -239,8 +179,7 @@ def generate_customize_script(team_id: int, token: str):
     """
 
     if run_shell(vm_command) != 0:
-        print(f"Error: Failed to create and configure the box of team {team_id}")
-        raise Exception(f"Failed to create the box of team {team_id}")
+        raise RuntimeError(f"Failed to create the box of team {team_id}")
 
 def destroy_box(team_id: int) -> None:
     """Removes a team box and the storage pool that belongs to it.
@@ -265,70 +204,66 @@ def reset_box(team_id: int, token: str) -> None:
     """
     print(f"Resetting the box of team {team_id}...")
     destroy_box(team_id)
-    generate_customize_script(team_id, token)
-    if run_shell(f"incus start vm{team_id} || ( incus info --show-log vm{team_id}; exit 1 )") != 0:
-        raise Exception(f"Box of team {team_id} was rebuilt but did not start")
+    create_box(team_id, token)
+    if run_shell(f"incus start vm{team_id}") != 0:
+        raise RuntimeError(f"Box of team {team_id} was rebuilt but did not start")
     print(f"Box of team {team_id} has been reset")
 
 
-if "setup" in sys.argv:
-    exit(0)
-
-if "reset" in sys.argv:
-    wanted = [arg for arg in sys.argv[sys.argv.index("reset") + 1:] if arg.isdigit()]
-    if not wanted:
-        print("Usage: customize-vm.py reset <team_id> [team_id...]")
-        exit(2)
+def reset_boxes(wanted: list) -> int:
     by_id = {str(team["id"]): team for team in teams}
     unknown = [team_id for team_id in wanted if team_id not in by_id]
-    if unknown:
-        print(f"No box on this node for team(s) {', '.join(unknown)}")
+    if not wanted or unknown:
+        print("Usage: customize-vm.py reset <team_id> [team_id...]")
+        print(f"No box on this node for: {', '.join(unknown) or 'nobody'}")
         print(f"Teams hosted here: {', '.join(sorted(by_id)) or 'none'}")
-        exit(2)
-    failed = []
+        return 2
+    failed = 0
     for team_id in wanted:
         try:
             reset_box(int(team_id), by_id[team_id]["token"])
-        except Exception as exc:
+        except RuntimeError as exc:
             print(f"Error resetting the box of team {team_id}: {exc}")
-            failed.append(team_id)
-    exit(1 if failed else 0)
+            failed = 1
+    return failed
 
-if "start" in sys.argv:
-    # Start all team VMs in a single command
+
+def start_boxes() -> None:
+    """A box that does not start is reported, but the others stay up."""
     print("Starting all team VMs...")
-    vm_list = " ".join([f"vm{team['id']}" for team in teams])
-    result = os.system(f"incus start {vm_list}")
-    if result == 0:
+    names = " ".join(f"vm{team['id']}" for team in teams)
+    if run_shell(f"incus start {names}") == 0:
         print("All VMs have been started successfully.")
     else:
         print("Error: Failed to start some or all VMs.")
-    exit(0)
 
-# Main execution starts here
-if not os.path.exists("/var/lib/incus/ready"):
-    # Create the base VM
+
+def build_boxes() -> int:
+    """First boot: the base image, then every team box cloned from it."""
     create_base_vm()
 
-# Import process pool for parallel execution
-
-# Modify the function to return success status instead of exiting
-def _generate_customize_script_wrapper(team):
-    try:
-        generate_customize_script(team["id"], team["token"])
+    def build(team: dict) -> bool:
+        try:
+            create_box(team["id"], team["token"])
+        except RuntimeError as exc:
+            print(f"Error generating VM for team {team['id']}: {exc}")
+            return False
         print(f"VM for team {team['id']} generated successfully.")
-        return 0
-    except Exception as e:
-        print(f"Error generating VM for team {team['id']}: {str(e)}")
-        return 1
+        return True
 
-# Create team VMs in parallel using process pool
-with Pool(processes=min(os.cpu_count(), len(teams))) as pool:
-    results = pool.map(_generate_customize_script_wrapper, teams)
-    
-    # Check if any process failed
-    if any(result != 0 for result in results):
-        print("Error: One or more team VM generation processes failed.")
-        exit(1)
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        if not all(list(pool.map(build, teams))):
+            print("Error: One or more team VM generation processes failed.")
+            return 1
+    print("All VMs generated successfully.")
+    return 0
 
-print("All VMs generated successfully.")
+
+if __name__ == "__main__":
+    command, *arguments = sys.argv[1:] or ["build"]
+    if command == "reset":
+        sys.exit(reset_boxes(arguments))
+    elif command == "start":
+        start_boxes()
+    else:
+        sys.exit(build_boxes())

@@ -35,6 +35,7 @@ type NodeStatus struct {
 	LastSeen     time.Time `json:"last_seen"`
 	Alive        bool      `json:"alive"`
 	Seen         bool      `json:"seen"`
+	Monitored    bool      `json:"monitored"`
 }
 
 type nodeEntry struct {
@@ -85,23 +86,22 @@ func (r *NodeRegistry) Statuses() []NodeStatus {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	declared := conf.Nodes
-	if len(declared) == 0 {
-		declared = []NodeInfo{{
-			Name:  processNode,
-			Roles: []string{"control", "vpn", "vm", "checker"},
-		}}
-	}
-
-	// A node whose only job is running checkers has no router, so it never
-	// checks in here: its worker checking in is what proves it is alive.
+	// A node without a router never checks in here: its worker checking in is
+	// what proves it is alive. On the other ones a live worker proves nothing
+	// about the router, which is the half the game network depends on.
 	liveWorkers := registry.LiveNames()
 
-	out := make([]NodeStatus, 0, len(declared))
-	seen := make(map[string]bool, len(declared))
-	for _, node := range declared {
+	out := make([]NodeStatus, 0, len(conf.Nodes))
+	seen := make(map[string]bool, len(conf.Nodes))
+	for _, node := range conf.Nodes {
 		seen[node.Name] = true
-		status := NodeStatus{Name: node.Name, Roles: node.Roles, Address: node.Address}
+		status := NodeStatus{
+			Name:    node.Name,
+			Roles:   node.Roles,
+			Address: node.Address,
+			// Nothing on a node that only hosts boxes reports to us.
+			Monitored: node.RunsRouter() || node.HasRole("control") || node.HasRole("checker"),
+		}
 		if entry, ok := r.nodes[node.Name]; ok {
 			status.Address = entry.address
 			status.NetworkState = entry.networkState
@@ -112,9 +112,10 @@ func (r *NodeRegistry) Statuses() []NodeStatus {
 			status.Alive = time.Since(entry.lastSeen) < nodeStaleAfter
 			status.Seen = true
 		}
-		if liveWorkers[node.Name] {
+		if !node.RunsRouter() && (node.Name == processNode || liveWorkers[node.Name]) {
 			status.Alive = true
 			status.Seen = true
+			status.LastSeen = time.Now()
 		}
 		out = append(out, status)
 	}
@@ -133,6 +134,7 @@ func (r *NodeRegistry) Statuses() []NodeStatus {
 			LastSeen:     entry.lastSeen,
 			Alive:        time.Since(entry.lastSeen) < nodeStaleAfter,
 			Seen:         true,
+			Monitored:    true,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -140,15 +142,11 @@ func (r *NodeRegistry) Statuses() []NodeStatus {
 }
 
 type nodeSyncRequest struct {
-	Token  string `json:"token"`
-	Node   string `json:"node"`
-	State  string `json:"state"`
-	Banned []int  `json:"banned"`
-	// Suspended are the VPN profiles this router currently has cut off, so the
-	// control node can show what is actually in force rather than what it asked
-	// for.
-	Suspended []string `json:"suspended"`
-	Version   string   `json:"version"`
+	Token   string `json:"token"`
+	Node    string `json:"node"`
+	State   string `json:"state"`
+	Banned  []int  `json:"banned"`
+	Version string `json:"version"`
 }
 
 type nodeSyncResponse struct {

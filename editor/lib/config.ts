@@ -22,6 +22,10 @@ export type Node = {
     public_address: string;
     ssh: string;
     path: string;
+    /** Deployed on the machine running run.py, next to the control node. */
+    local: boolean;
+    /** Overrides the global port, for the nodes sharing a machine. */
+    wireguard_port: number | null;
     weight: number;
     checker_concurrency: number;
     teams: number[];
@@ -59,6 +63,7 @@ export type Config = {
     traffic_monitor: boolean;
     pcap: boolean;
     pcap_max_size: number;
+    checkers_dir: string;
     nodes: Node[];
 };
 
@@ -100,6 +105,7 @@ export const defaultConfig = (): Config => ({
     traffic_monitor: true,
     pcap: false,
     pcap_max_size: 512,
+    checkers_dir: "./gameserver/checkers",
     nodes: [],
 });
 
@@ -110,11 +116,16 @@ export const defaultNode = (index: number): Node => ({
     public_address: "",
     ssh: "",
     path: "~/ctfbox",
+    local: false,
+    wireguard_port: null,
     weight: 1,
     checker_concurrency: 0,
     teams: [],
     vm_teams: [],
 });
+
+/** The highest usable id: 10.80.253.0/24 is the organizers' own subnet. */
+export const MAX_TEAM_ID = 252;
 
 export const generateTeams = (count: number, withNop: boolean): Team[] => {
     const teams: Team[] = [];
@@ -148,20 +159,19 @@ const asNullableString = (value: unknown): string | null =>
 const asBool = (value: unknown, fallback: boolean): boolean =>
     typeof value === "boolean" ? value : fallback;
 
-const asIntArray = (value: unknown): number[] =>
+const asNumbers = (value: unknown): number[] =>
     Array.isArray(value)
         ? value
               .map((entry) => asNumber(entry, Number.NaN))
-              .filter((entry) => Number.isFinite(entry))
+              .filter(Number.isFinite)
         : [];
 
 /**
- * Reads an arbitrary object into a Config, filling in whatever is missing.
- * Configurations written before a field existed must keep importing cleanly.
+ * Whether a node runs a router, and so has a public address at all. The control
+ * node always does: the game server drives the network through it.
  */
-/** Whether a node terminates tunnels, and so has a public address at all. */
-export const isVpnNode = (roles: string[]) =>
-    roles.includes("vpn") || roles.includes("router");
+export const runsRouter = (roles: string[]) =>
+    ["control", "vpn", "router"].some((role) => roles.includes(role));
 
 /**
  * The fields to drop when a node's roles change.
@@ -173,12 +183,38 @@ export const isVpnNode = (roles: string[]) =>
  */
 export const rolesPatch = (node: Node, roles: string[]): Partial<Node> => {
     const patch: Partial<Node> = { roles };
-    if (!isVpnNode(roles) && node.public_address) patch.public_address = "";
+    if (!runsRouter(roles)) {
+        if (node.public_address) patch.public_address = "";
+        if (node.wireguard_port) patch.wireguard_port = null;
+    }
     if (!roles.includes("checker") && node.checker_concurrency)
         patch.checker_concurrency = 0;
     return patch;
 };
 
+/**
+ * Exactly one machine owns the game server and the database: the first one that
+ * says so, or the first of all. It is how run.py resolves it too, so a config
+ * that says otherwise is corrected rather than refused.
+ */
+const withOneControl = (nodes: Node[]): Node[] => {
+    const control = Math.max(
+        nodes.findIndex((node) => node.roles.includes("control")),
+        0,
+    );
+    return nodes.map((node, index) => {
+        const others = node.roles.filter((role) => role !== "control");
+        return {
+            ...node,
+            roles: index === control ? ["control", ...others] : others,
+        };
+    });
+};
+
+/**
+ * Reads an arbitrary object into a Config, filling in whatever is missing.
+ * Configurations written before a field existed must keep importing cleanly.
+ */
 export const parseConfig = (raw: unknown): Config => {
     const base = defaultConfig();
     if (typeof raw !== "object" || raw === null) return base;
@@ -197,37 +233,29 @@ export const parseConfig = (raw: unknown): Config => {
           })
         : [];
 
-    const parsedNodes: Node[] = Array.isArray(data.nodes)
+    const nodes: Node[] = Array.isArray(data.nodes)
         ? data.nodes.map((entry, index) => {
               const node = (entry ?? {}) as Record<string, unknown>;
-              const address = asString(node.address, "");
               return {
                   name: asString(node.name, `node-${index}`),
-                  roles: Array.isArray(node.roles)
-                      ? node.roles.map((role) => String(role))
-                      : [...ALL_ROLES],
-                  address,
-                  public_address: asString(node.public_address, address),
+                  // Like run.py, which reads no roles as every role.
+                  roles:
+                      Array.isArray(node.roles) && node.roles.length > 0
+                          ? node.roles.map(String)
+                          : [...ALL_ROLES],
+                  address: asString(node.address, ""),
+                  public_address: asString(node.public_address, ""),
                   ssh: asString(node.ssh, ""),
                   path: asString(node.path, "~/ctfbox"),
+                  local: asBool(node.local, false),
+                  wireguard_port: asNumber(node.wireguard_port, 0) || null,
                   weight: asNumber(node.weight, 1),
                   checker_concurrency: asNumber(node.checker_concurrency, 0),
-                  teams: asIntArray(node.teams),
-                  vm_teams: asIntArray(node.vm_teams),
+                  teams: asNumbers(node.teams),
+                  vm_teams: asNumbers(node.vm_teams),
               };
           })
         : [];
-
-    // The control role belongs to the first node and only to it: exactly one
-    // machine owns the game server and the database, and run.py resolves it the
-    // same way. A config that says otherwise is corrected rather than refused.
-    const nodes: Node[] = parsedNodes.map((node, index) => ({
-        ...node,
-        roles:
-            index === 0
-                ? ["control", ...node.roles.filter((role) => role !== "control")]
-                : node.roles.filter((role) => role !== "control"),
-    }));
 
     const vmMode = asString(data["vm_mode"], base.vm_mode);
 
@@ -283,71 +311,46 @@ export const parseConfig = (raw: unknown): Config => {
         traffic_monitor: asBool(data.traffic_monitor, true),
         pcap: asBool(data.pcap, false),
         pcap_max_size: asNumber(data.pcap_max_size, base.pcap_max_size),
-        nodes,
+        checkers_dir: asString(data.checkers_dir, base.checkers_dir),
+        nodes: withOneControl(nodes),
     };
 };
 
+/** What a node has to say for itself: the rest is a default of run.py. */
+const serializeNode = (node: Node): Record<string, unknown> => {
+    const out: Record<string, unknown> = {
+        name: node.name,
+        roles: node.roles,
+        address: node.address,
+    };
+    if (node.public_address && node.public_address !== node.address)
+        out.public_address = node.public_address;
+    if (node.ssh) out.ssh = node.ssh;
+    if (node.path && node.path !== "~/ctfbox") out.path = node.path;
+    if (node.local) out.local = true;
+    if (node.wireguard_port) out.wireguard_port = node.wireguard_port;
+    if (node.weight !== 1) out.weight = node.weight;
+    if (node.checker_concurrency > 0)
+        out.checker_concurrency = node.checker_concurrency;
+    if (node.teams.length > 0) out.teams = node.teams;
+    if (node.vm_teams.length > 0) out.vm_teams = node.vm_teams;
+    return out;
+};
+
 /**
- * Produces the object actually written to config.json. Optional sections are
- * dropped when they carry no information, so a single machine setup stays as
- * short as it has always been.
+ * Produces the object actually written to config.json. A single machine setup
+ * has no nodes section, so it stays as short as it has always been.
  */
 export const serializeConfig = (config: Config): Record<string, unknown> => {
-    const out: Record<string, unknown> = {
-        gameserver_token: config.gameserver_token,
-        server_addr: config.server_addr,
-        wireguard_port: config.wireguard_port,
-        wireguard_profiles: config.wireguard_profiles,
-        dns: config.dns,
-        tick_time: config.tick_time,
-        flag_expire_ticks: config.flag_expire_ticks,
-        initial_service_score: config.initial_service_score,
-        max_flags_per_request: config.max_flags_per_request,
-        submission_timeout: config.submission_timeout,
-        network_limit_bandwidth: config.network_limit_bandwidth,
-        max_vm_cpus: config.max_vm_cpus,
-        max_vm_mem: config.max_vm_mem,
-        teams: config.teams.map((team) => ({
-            id: team.id,
-            name: team.name,
-            token: team.token,
-            nop: team.nop,
-            image: team.image,
-        })),
-        vm_mode: config.vm_mode,
-        start_time: config.start_time,
-        end_time: config.end_time,
-        scoreboard_freeze_time: config.scoreboard_freeze_time,
+    const { nodes, ...rest } = config;
+    return {
+        ...rest,
         max_disk_size: config.vm_mode === "none" ? null : config.max_disk_size,
-        gameserver_exposed_port: config.gameserver_exposed_port,
-        credential_server: config.credential_server,
-        debug: config.debug,
-        grace_time: config.grace_time,
-        checker_concurrency: config.checker_concurrency,
-        checker_timeout: config.checker_timeout,
-        traffic_monitor: config.traffic_monitor,
+        // An empty field means "off", exactly like the switch above it.
+        gameserver_exposed_port: config.gameserver_exposed_port || null,
+        credential_server: config.credential_server || null,
+        ...(nodes.length > 0 && { nodes: nodes.map(serializeNode) }),
     };
-
-    if (config.nodes.length > 0) {
-        out.nodes = config.nodes.map((node) => {
-            const entry: Record<string, unknown> = {
-                name: node.name,
-                roles: node.roles,
-                address: node.address,
-            };
-            if (node.public_address && node.public_address !== node.address)
-                entry.public_address = node.public_address;
-            if (node.ssh) entry.ssh = node.ssh;
-            if (node.path && node.path !== "~/ctfbox") entry.path = node.path;
-            if (node.weight !== 1) entry.weight = node.weight;
-            if (node.checker_concurrency > 0)
-                entry.checker_concurrency = node.checker_concurrency;
-            if (node.teams.length > 0) entry.teams = node.teams;
-            if (node.vm_teams.length > 0) entry.vm_teams = node.vm_teams;
-            return entry;
-        });
-    }
-    return out;
 };
 
 export const configToJson = (config: Config): string =>

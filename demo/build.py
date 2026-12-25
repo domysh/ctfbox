@@ -36,7 +36,13 @@ ROUNDS = 70
 TICK = 120
 INITIAL_SCORE = 5000.0
 FLAG_EXPIRE = 5
-NODES = ["front", "edge", "arena"]
+NODES = {
+    "front": ["control", "vpn", "checker"],
+    "edge": ["vpn", "vm", "checker"],
+    "arena": ["vm", "checker"],
+}
+VPN_NODES = [name for name, roles in NODES.items() if "vpn" in roles]
+FLAG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 TEAM_NAMES = [
     "Nop Team",
@@ -89,7 +95,7 @@ class Team:
         self.name = TEAM_NAMES[index]
         self.nop = index == 0
         self.ip = f"10.60.{index}.1"
-        self.node = NODES[index % len(NODES)]
+        self.node = VPN_NODES[index % len(VPN_NODES)]  # where its tunnels end
         self.token = "".join(rng.choice("0123456789abcdef") for _ in range(64))
         # What kind of team this is: how often it lands an exploit, and how
         # often it breaks its own service while patching.
@@ -165,30 +171,30 @@ def simulate(rng: random.Random):
                     entry.get_flag = 101
                     entry.get_msg = "Everything is ok"
 
-        # Attacks, resolved against the scores of the round before.
+        # Attacks: like on the real game server, every flag moves the scores
+        # the next one is worth.
         for attacker in teams:
             if attacker.nop:
                 continue
             for victim in teams:
-                if victim.id == attacker.id:
-                    continue
+                if victim.id == attacker.id or victim.nop:
+                    continue  # the flags of the NOP team are refused
                 for service in SERVICES:
                     name = service["name"]
                     victim_state = state[victim.id][name]
                     if victim_state.down_for > 0 or victim_state.sla_check != 101:
                         continue  # cannot steal from a service that is down
-                    if rng.random() > attacker.skill * (0.25 if victim.nop else 0.6):
+                    if rng.random() > attacker.skill * 0.6:
                         continue
                     attacker_state = state[attacker.id][name]
                     points = offense_points(attacker_state.score, victim_state.score)
                     attacker_state.score += points
                     attacker_state.offense += points
                     attacker_state.stolen += 1
-                    if not victim.nop:
-                        lost = min(victim_state.score, points)
-                        victim_state.score -= lost
-                        victim_state.defense -= lost
-                        victim_state.lost += 1
+                    lost = min(victim_state.score, points)
+                    victim_state.score -= lost
+                    victim_state.defense -= lost
+                    victim_state.lost += 1
                     key = (attacker.id, victim.id, name)
                     edge = attacks.setdefault(
                         key,
@@ -274,12 +280,9 @@ def with_diffs(current: dict, previous: dict | None) -> dict:
         for position, service in enumerate(team["services"]):
             entry = dict(service)
             for field, diff in fields:
-                before = (
-                    previous["scores"][index]["services"][position][field]
-                    if previous
-                    else 0
-                )
-                entry[diff] = round(service[field] - before, 4)
+                # Nothing moved before the first round.
+                before = previous["scores"][index]["services"][position] if previous else service
+                entry[diff] = round(service[field] - before[field], 4)
             services.append(entry)
         out["scores"].append(
             {"team": team["team"], "score": team["score"], "services": services}
@@ -333,11 +336,16 @@ def sample_pcap(out: str) -> None:
         handle.write(body)
 
 
+def random_flag(rng: random.Random) -> str:
+    return "".join(rng.choices(FLAG_ALPHABET, k=31)) + "="
+
+
 def build_fixtures(out: str) -> None:
     rng = random.Random(SEED)
     teams, state, history, attacks, submissions = simulate(rng)
     now = datetime.now(timezone.utc)
-    start = now - timedelta(seconds=ROUNDS * TICK)
+    # Round 0 included, and the last one has just been published.
+    start = now - timedelta(seconds=(ROUNDS + 1) * TICK)
 
     # --- public API ----------------------------------------------------
     write_json(out, "api/status", {
@@ -426,11 +434,11 @@ def build_fixtures(out: str) -> None:
         },
     ])
 
-    build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, now, start)
+    build_admin_fixtures(out, rng, teams, state, attacks, submissions, now, start)
     sample_pcap(out)
 
 
-def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, now, start):
+def build_admin_fixtures(out, rng, teams, state, attacks, submissions, now, start):
     write_json(out, "api/admin/whoami", {
         "admin": True,
         "ip": "10.80.253.1",
@@ -463,23 +471,20 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
         "nodes": [
             {
                 "name": name,
-                "address": f"10.10.240.{index + 1}",
+                "address": f"10.10.240.{index}" if name in VPN_NODES else "192.168.1.30",
                 "roles": roles,
-                "network_state": "unlocked",
+                # Only a router has a network to report on: the other nodes are
+                # known to be alive because their checker worker is.
+                "network_state": "unlocked" if name in VPN_NODES else "",
                 "banned_teams": [],
-                "version": "1",
+                "version": "1" if name in VPN_NODES else "",
                 "first_seen": iso(start),
                 "last_seen": iso(now - timedelta(seconds=4)),
                 "alive": True,
                 "seen": True,
+                "monitored": True,
             }
-            for index, (name, roles) in enumerate(
-                [
-                    ("front", ["control", "vpn", "checker"]),
-                    ("edge", ["vpn", "vm", "checker"]),
-                    ("arena", ["vm", "checker"]),
-                ]
-            )
+            for index, (name, roles) in enumerate(NODES.items(), start=1)
         ],
         "workers": [
             {
@@ -539,7 +544,6 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
             "game_banned": False,
             "network_banned": False,
             "ban_reason": "",
-            "node": team.node,
             "ip": team.ip,
             "token": team.token,
         }
@@ -562,25 +566,30 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
     for index in range(120):
         team = rng.choice(teams)
         service = rng.choice(SERVICES)
+        action = actions[index % 3]
+        # The newest ones are still waiting for a worker, or running on one.
+        job_state = "queued" if index < 4 else "running" if index < 9 else "done"
         entry = state[team.id][service["name"]]
-        status = entry.sla_check if index % 3 == 0 else 101
-        started = now - timedelta(seconds=rng.randint(5, TICK * 2))
+        broken = action == "CHECK_SLA" and entry.sla_check != 101
+        created = now - timedelta(seconds=index * 3 + rng.randint(1, 3))
+        started = created + timedelta(seconds=1)
+        duration = rng.randint(120, 7000)
         jobs.append({
             "id": 12043 - index,
-            "round": ROUNDS - (index // 30),
+            "round": ROUNDS - (index // 40),
             "team_id": team.id,
             "team": team.ip,
             "service": service["name"],
-            "action": actions[index % 3],
+            "action": action,
             "flag": "",
-            "state": "done" if index > 8 else rng.choice(["running", "queued"]),
-            "worker": rng.choice(NODES),
-            "status": status if index > 8 else 0,
-            "message": entry.sla_msg if status != 101 else "Everything is ok",
-            "created_at": iso(started),
-            "started_at": iso(started + timedelta(seconds=1)),
-            "finished_at": iso(started + timedelta(seconds=rng.randint(1, 8))),
-            "duration_ms": rng.randint(120, 7000),
+            "state": job_state,
+            "worker": "" if job_state == "queued" else rng.choice(list(NODES)),
+            "status": 0 if job_state != "done" else entry.sla_check if broken else 101,
+            "message": "" if job_state != "done" else entry.sla_msg if broken else "Everything is ok",
+            "created_at": iso(created),
+            "started_at": None if job_state == "queued" else iso(started),
+            "finished_at": iso(started + timedelta(milliseconds=duration)) if job_state == "done" else None,
+            "duration_ms": duration if job_state == "done" else 0,
         })
     write_json(out, "api/admin/jobs", jobs)
 
@@ -675,27 +684,36 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
             "victim_id": entry["victim_id"],
             "victim": f"10.60.{entry['victim_id']}.1",
             "service": entry["service"],
-            "flag": "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(31)) + "=",
+            "flag": random_flag(rng),
             "status": "ACCEPTED",
             "reason": "accepted",
             "points": round(entry["points"], 4),
         })
     refusals = ["duplicate", "expired", "own", "invalid", "nop", "rate-limited"]
+    players = [team for team in teams if not team.nop]
     for index in range(340):
         identifier += 1
-        team = rng.choice([team for team in teams if not team.nop])
-        victim = rng.choice([other for other in teams if other.id != team.id])
+        team = rng.choice(players)
         reason = rng.choices(refusals, weights=[46, 18, 12, 14, 8, 2])[0]
+        # Whose flag it was, which the game server only knows for a real one.
+        if reason == "own":
+            victim = team
+        elif reason == "nop":
+            victim = teams[0]
+        elif reason in ("invalid", "rate-limited"):
+            victim = None
+        else:
+            victim = rng.choice([other for other in players if other is not team])
         events.append({
             "id": identifier,
             "at": iso(now - timedelta(seconds=(index + 1) * 4)),
             "round": ROUNDS - rng.randint(0, 3),
             "team_id": team.id,
             "team": team.ip,
-            "victim_id": victim.id if reason not in ("invalid", "rate-limited") else -1,
-            "victim": victim.ip if reason not in ("invalid", "rate-limited") else "",
-            "service": rng.choice(SERVICES)["name"] if reason not in ("invalid", "rate-limited") else "",
-            "flag": "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(31)) + "=",
+            "victim_id": victim.id if victim else -1,
+            "victim": victim.ip if victim else "",
+            "service": rng.choice(SERVICES)["name"] if victim else "",
+            "flag": random_flag(rng) if reason != "rate-limited" else "",
             "status": "DENIED",
             "reason": reason,
             "points": 0,
@@ -753,7 +771,7 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
                 "team_id": team.id,
                 "profile": number,
                 "address": f"10.80.{team.id}.{number}",
-                "node": NODES[team.id % len(NODES)],
+                "node": team.node,
                 "rx": rx,
                 "tx": tx,
                 "handshake": int((now - timedelta(
@@ -787,25 +805,12 @@ def build_admin_fixtures(out, rng, teams, state, history, attacks, submissions, 
     totals.append({
         "team_id": -1, "rx": admin_rx, "tx": admin_tx, "profiles": 2, "active": 2,
     })
-    # One suspended profile, so the demo shows what that looks like.
-    suspended = ["10.80.4.2"]
     write_json(out, "api/admin/traffic/peers", {
         "minutes": 60,
         "profiles": profiles,
         "teams": totals,
-        "suspended": suspended,
-    })
-    write_json(out, "api/admin/vpn/profiles", {
-        "suspended": [
-            {
-                "address": address,
-                "team_id": int(address.split(".")[2]),
-                "profile": int(address.split(".")[3]),
-                "suspended": True,
-                "admin": False,
-            }
-            for address in suspended
-        ],
+        # One suspended profile, so the demo shows what that looks like.
+        "suspended": ["10.80.4.2"],
     })
 
     write_json(out, "api/admin/pcap/status", {
@@ -894,10 +899,7 @@ def main() -> int:
         os.makedirs(os.path.join(out, route), exist_ok=True)
         shutil.copyfile(index, os.path.join(out, route, "index.html"))
 
-    for extra in ("CNAME",):
-        source = os.path.join(HERE, extra)
-        if os.path.exists(source):
-            shutil.copyfile(source, os.path.join(out, extra))
+    shutil.copyfile(os.path.join(HERE, "CNAME"), os.path.join(out, "CNAME"))
 
     build_fixtures(out)
 

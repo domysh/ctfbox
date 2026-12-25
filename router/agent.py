@@ -24,7 +24,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -48,17 +47,16 @@ PCAP_ROTATE = int(os.environ.get("PCAP_ROTATE", "60"))  # seconds per file
 PCAP_MAX_MB = int(os.environ.get("PCAP_MAX_SIZE", "512"))  # ring size on disk
 
 IPT = "iptables-nft"
-IPT_SAVE = "iptables-nft-save"
-IP_CMD = "ip"
 
-# `vm` counts what reaches a team vulnbox, `vpn` what a player tunnel sends.
+# Who is sending: `vm` is a team vulnbox, `vpn` a player tunnel. Either way what
+# is counted is the traffic towards the vulnboxes.
 CHAIN_VM = "ACCT_VM_{}"
 CHAIN_PLAYER = "ACCT_PLY_{}"
 DISPATCH = "TRAFFIC_ACCT"
 
 
-def run(args: list[str], check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(args, capture_output=True, text=True, check=check)
+def run(args: list[str], stdin: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, input=stdin)
 
 
 def log(msg: str) -> None:
@@ -75,35 +73,39 @@ def setup_accounting() -> bool:
 
     A flat team x team ruleset would make every packet walk n^2 rules; with a
     dispatch chain per source the cost stays linear in the number of teams.
-    The rules are added one by one (instead of iptables-restore) so that the
-    rules entry.sh installed are left untouched.
+    Everything is loaded at once: one process per rule would keep a big game
+    waiting for minutes. --noflush leaves the rules entry.sh installed alone and
+    only empties the chains declared here, so running this twice is harmless.
     """
     if not TEAM_IDS:
         log("no teams configured, traffic accounting disabled")
         return False
 
-    def ensure(table_args: list[str]) -> None:
-        if run([IPT, "-t", "mangle", "-C", *table_args]).returncode != 0:
-            run([IPT, "-t", "mangle", "-A", *table_args])
-
-    run([IPT, "-t", "mangle", "-N", DISPATCH])
-    ensure(["PREROUTING", "-j", DISPATCH])
-
+    chains, rules = [DISPATCH], []
     for team in TEAM_IDS:
         for src_net, chain in (
             (f"10.60.{team}.0/24", CHAIN_VM.format(team)),
             (f"10.80.{team}.0/24", CHAIN_PLAYER.format(team)),
         ):
-            run([IPT, "-t", "mangle", "-N", chain])
-            ensure([DISPATCH, "-s", src_net, "-j", chain])
+            chains.append(chain)
+            rules.append(f"-A {DISPATCH} -s {src_net} -j {chain}")
             for dst in TEAM_IDS:
-                dst_net = f"10.60.{dst}.0/24"
                 # A rule without a target only counts and falls through, so the
                 # connection counter rides along the byte counter instead of
                 # stealing the first packet of every flow from it.
-                ensure([chain, "-d", dst_net, "-m", "conntrack", "--ctstate", "NEW"])
-                ensure([chain, "-d", dst_net, "-j", "RETURN"])
+                match = f"-A {chain} -d 10.60.{dst}.0/24"
+                rules.append(f"{match} -m conntrack --ctstate NEW")
+                rules.append(f"{match} -j RETURN")
 
+    declared = [f":{chain} - [0:0]" for chain in chains]
+    ruleset = "\n".join(["*mangle", *declared, *rules, "COMMIT", ""])
+    proc = run([f"{IPT}-restore", "--noflush"], stdin=ruleset)
+    jump = ["PREROUTING", "-j", DISPATCH]
+    if proc.returncode == 0 and run([IPT, "-t", "mangle", "-C", *jump]).returncode != 0:
+        proc = run([IPT, "-t", "mangle", "-A", *jump])
+    if proc.returncode != 0:
+        log(f"cannot install the traffic counters: {proc.stderr.strip()}")
+        return False
     log(f"traffic accounting ready for {len(TEAM_IDS)} teams")
     return True
 
@@ -113,16 +115,18 @@ COUNTER_RE = re.compile(
 )
 
 
-def read_counters() -> dict[tuple[str, int, int], tuple[int, int, int]]:
-    """Returns {(kind, src_team, dst_team): (packets, bytes, connections)}.
+def read_counters() -> dict[tuple[str, int, int], tuple[int, int, int]] | None:
+    """Returns {(kind, src_team, dst_team): (packets, bytes, connections)}, or
+    None when they cannot be read: taking that for "no traffic at all" would
+    count everything again at the next round.
 
     Every team pair has two rules: the conntrack one counts how many flows were
     opened, the plain one counts every packet that crossed.
     """
-    proc = run([IPT_SAVE, "-c", "-t", "mangle"])
+    proc = run([f"{IPT}-save", "-c", "-t", "mangle"])
     if proc.returncode != 0:
         log(f"cannot read counters: {proc.stderr.strip()}")
-        return {}
+        return None
     counters: dict[tuple[str, int, int], list[int]] = {}
     for line in proc.stdout.splitlines():
         match = COUNTER_RE.match(line.strip())
@@ -139,73 +143,70 @@ def read_counters() -> dict[tuple[str, int, int], tuple[int, int, int]]:
     return {key: tuple(value) for key, value in counters.items()}
 
 
-def diff_counters(previous, current):
+def delta(new: int, old: int) -> int:
+    """A counter that went backwards has started again from zero."""
+    return new - old if new >= old else new
+
+
+def diff_counters(previous: dict, current: dict) -> list[dict]:
     samples = []
-    for key, values in current.items():
-        old = previous.get(key, (0, 0, 0))
-        # A counter that went backwards means the rules were reinstalled.
-        deltas = [
-            new - was if new >= was else new
-            for new, was in zip(values, old)
-        ]
-        if all(delta <= 0 for delta in deltas):
-            continue
-        kind, src, dst = key
-        samples.append(
-            {
-                "kind": kind,
-                "src_team": src,
-                "dst_team": dst,
-                "packets": max(deltas[0], 0),
-                "bytes": max(deltas[1], 0),
-                "conns": max(deltas[2], 0),
-            }
-        )
+    for (kind, src, dst), values in current.items():
+        old = previous.get((kind, src, dst), (0, 0, 0))
+        packets, size, conns = map(delta, values, old)
+        if packets or size or conns:
+            samples.append(
+                {
+                    "kind": kind,
+                    "src_team": src,
+                    "dst_team": dst,
+                    "packets": packets,
+                    "bytes": size,
+                    "conns": conns,
+                }
+            )
     return samples
 
 
 def diff_peers(previous: dict, current: list[dict]) -> tuple[list[dict], dict]:
-    """Per profile deltas. WireGuard counters only ever grow, except across a
-    restart, where they start from zero again."""
+    """Per profile deltas, and the counters to compare the next reading with."""
     samples = []
     latest = {}
     for peer in current:
         key = peer["public_key"]
         latest[key] = (peer["rx"], peer["tx"])
-        old_rx, old_tx = previous.get(key, (0, 0))
-        rx = peer["rx"] - old_rx if peer["rx"] >= old_rx else peer["rx"]
-        tx = peer["tx"] - old_tx if peer["tx"] >= old_tx else peer["tx"]
-        if rx <= 0 and tx <= 0:
-            continue
-        samples.append(
-            {
-                "team": peer["team"],
-                "profile": peer["profile"],
-                "address": peer["address"],
-                "rx": rx,
-                "tx": tx,
-                "handshake": peer["handshake"],
-            }
-        )
+        rx, tx = map(delta, latest[key], previous.get(key, (0, 0)))
+        if rx or tx:
+            samples.append(
+                {
+                    "team": peer["team"],
+                    "profile": peer["profile"],
+                    "address": peer["address"],
+                    "rx": rx,
+                    "tx": tx,
+                    "handshake": peer["handshake"],
+                }
+            )
     return samples, latest
 
 
-def push_samples(samples: list[dict], peers: list[dict] | None = None) -> None:
-    if not (samples or peers) or not CONTROL:
-        return
-    payload = json.dumps(
-        {"token": TOKEN, "node": NODE, "samples": samples, "peers": peers or []}
-    ).encode()
+def post_to_control(path: str, payload: dict) -> bytes:
+    """Calls the cluster API of the control node, raises OSError when it fails."""
     request = urllib.request.Request(
-        f"{CONTROL}:8082/node/traffic",
-        data=payload,
+        f"{CONTROL}:8082{path}",
+        data=json.dumps({"token": TOKEN, "node": NODE, **payload}).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.read()
+
+
+def push_samples(samples: list[dict], peers: list[dict]) -> None:
+    if not (samples or peers) or not CONTROL:
+        return
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            response.read()
-    except (urllib.error.URLError, OSError) as exc:
+        post_to_control("/node/traffic", {"samples": samples, "peers": peers})
+    except OSError as exc:
         log(f"cannot push traffic samples: {exc}")
 
 
@@ -219,12 +220,14 @@ def traffic_loop() -> None:
     while True:
         time.sleep(INTERVAL)
         try:
-            samples = []
-            if accounting:
-                current = read_counters()
-                samples = diff_counters(previous, current)
-                previous = current
-            peers, previous_peers = diff_peers(previous_peers, wireguard_peers())
+            samples, peers = [], []
+            counters = read_counters() if accounting else None
+            if counters is not None:
+                samples = diff_counters(previous, counters)
+                previous = counters
+            live = wireguard_peers()
+            if live is not None:
+                peers, previous_peers = diff_peers(previous_peers, live)
             push_samples(samples, peers)
         except Exception as exc:  # never let the collector kill the router
             log(f"traffic loop error: {exc}")
@@ -241,6 +244,8 @@ def traffic_loop() -> None:
 
 PCAP_GLOBAL_HEADER = 24
 PCAP_RECORD_HEADER = 16
+
+LINKTYPE_RAW = 101  # what a WireGuard interface captures: bare IP packets
 
 # The four pcap magics: big/little endian, microsecond/nanosecond resolution.
 PCAP_MAGICS = {
@@ -259,6 +264,13 @@ def pcap_files() -> list[str]:
     except OSError:
         return []
     return [os.path.join(PCAP_DIR, name) for name in names]
+
+
+def file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
 
 
 def pcap_header(handle) -> tuple[str, int, int, int] | None:
@@ -299,14 +311,6 @@ def pcap_start_time(path: str) -> float | None:
 
 def pcap_status() -> dict:
     files = pcap_files()
-    sizes = []
-    for path in files:
-        try:
-            sizes.append(os.path.getsize(path))
-        except OSError:
-            sizes.append(0)
-    oldest = pcap_start_time(files[0]) if files else None
-    newest = pcap_start_time(files[-1]) if files else None
     free = None
     try:
         free = shutil.disk_usage(PCAP_DIR).free
@@ -317,11 +321,11 @@ def pcap_status() -> dict:
         "enabled": PCAP_ENABLED,
         "interface": PCAP_IFACE,
         "files": len(files),
-        "bytes": sum(sizes),
+        "bytes": sum(map(file_size, files)),
         "max_bytes": PCAP_MAX_MB * 1024 * 1024,
         "rotate_seconds": PCAP_ROTATE,
-        "oldest": oldest,
-        "newest": newest,
+        "oldest": pcap_start_time(files[0]) if files else None,
+        "newest": pcap_start_time(files[-1]) if files else None,
         "free_bytes": free,
     }
 
@@ -331,21 +335,12 @@ def prune_pcaps() -> None:
     tcpdump is writing right now is never touched."""
     limit = PCAP_MAX_MB * 1024 * 1024
     files = pcap_files()
-    sizes = {}
-    total = 0
-    for path in files:
-        try:
-            sizes[path] = os.path.getsize(path)
-        except OSError:
-            sizes[path] = 0
-        total += sizes[path]
-    while len(files) > 1 and total > limit:
-        oldest = files.pop(0)
-        try:
-            os.remove(oldest)
-            total -= sizes[oldest]
-        except OSError:
+    total = sum(map(file_size, files))
+    for oldest in files[:-1]:
+        if total <= limit:
             break
+        total -= file_size(oldest)
+        os.remove(oldest)
 
 
 def capture_loop() -> None:
@@ -420,6 +415,15 @@ def select_pcap_files(
     return selected
 
 
+def filter_error(path: str, bpf: str) -> str:
+    """What tcpdump thinks is wrong with a filter, empty when it is valid."""
+    if not bpf:
+        return ""
+    proc = run(["tcpdump", "-r", path, "-d", "--", bpf])
+    lines = proc.stderr.strip().splitlines()
+    return "" if proc.returncode == 0 else (lines or ["invalid filter"])[-1]
+
+
 COPY_BLOCK = 1 << 20
 CHUNK_SIZE = 1 << 18
 
@@ -447,9 +451,7 @@ def stream_filtered_pcap(write, files: list[tuple[str, float, float | None]],
         trim_head = start is not None and opened < start
         trim_tail = end is not None and (closed is None or closed > end)
 
-        command = ["tcpdump", "-r", path, "-w", "-", "-n"]
-        if bpf:
-            command.append(bpf)
+        command = ["tcpdump", "-r", path, "-w", "-", "-n", *(["--", bpf] if bpf else [])]
         proc = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
         )
@@ -506,7 +508,7 @@ def stream_filtered_pcap(write, files: list[tuple[str, float, float | None]],
             proc.wait()
 
     if out_format is None:
-        write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 1))
+        write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, LINKTYPE_RAW))
         written += PCAP_GLOBAL_HEADER
     return written
 
@@ -539,14 +541,13 @@ def reconcile_gameserver_route() -> None:
     address = resolve("gameserver")
     if not address:
         return  # a node without a local game server: nothing to route
-    run([IP_CMD, "route", "replace", "10.10.0.1/32", "via", address])
+    run(["ip", "route", "replace", "10.10.0.1/32", "via", address])
 
 
 AGENT_VERSION = "1"
 
 
-def sync_with_control(state: str, banned: set[int],
-                      suspended: set[str] | None = None) -> dict | None:
+def sync_with_control(state: str, banned: set[int]) -> dict | None:
     """Heartbeat and state exchange with the control node.
 
     One call does everything: it says this router is alive and what its ruleset
@@ -556,26 +557,14 @@ def sync_with_control(state: str, banned: set[int],
     """
     if not CONTROL or not TOKEN:
         return None
-    payload = json.dumps(
-        {
-            "token": TOKEN,
-            "node": NODE,
-            "state": state,
-            "banned": sorted(banned),
-            "suspended": sorted(suspended or ()),
-            "version": AGENT_VERSION,
-        }
-    ).encode()
-    request = urllib.request.Request(
-        f"{CONTROL}:8082/cluster/node-sync",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return json.loads(response.read())
-    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+        return json.loads(
+            post_to_control(
+                "/cluster/node-sync",
+                {"state": state, "banned": sorted(banned), "version": AGENT_VERSION},
+            )
+        )
+    except (OSError, ValueError):
         # The control node may simply not be up yet.
         return None
 
@@ -602,16 +591,14 @@ def current_state() -> tuple[str, set[int]]:
 
 def reconcile_network_state() -> None:
     state, banned = current_state()
-    declared = set(configured_peers())
-    live = {peer["address"] for peer in wireguard_peers()}
-    desired = sync_with_control(state, banned, declared - live)
+    desired = sync_with_control(state, banned)
     if desired is None:
         return
-    wanted_state = desired.get("state") or ""
-    wanted_bans = {int(t) for t in desired.get("banned") or []}
-    reconcile_peers({str(a) for a in desired.get("suspended") or []})
+    wanted_state = desired.get("state") or "unknown"
+    wanted_bans = set(desired.get("banned") or [])
+    reconcile_peers(set(desired.get("suspended") or []))
 
-    if wanted_state and wanted_state != "unknown" and wanted_state != state:
+    if wanted_state not in ("unknown", state):
         command = STATE_COMMANDS.get(wanted_state)
         if command is None:
             log(f"control node asked for an unknown network state: {wanted_state}")
@@ -647,28 +634,8 @@ ALLOWED_COMMANDS = {"lock", "unlock", "freeze", "status"}
 TEAM_COMMANDS = {"ban", "unban"}
 
 
-def wireguard_status() -> list[dict]:
-    proc = run(["wg", "show", "wg0", "dump"])
-    if proc.returncode != 0:
-        return []
-    peers = []
-    for index, line in enumerate(proc.stdout.splitlines()):
-        if index == 0:  # first line describes the interface itself
-            continue
-        fields = line.split("\t")
-        if len(fields) < 8:
-            continue
-        peers.append(
-            {
-                "public_key": fields[0],
-                "endpoint": fields[2],
-                "allowed_ips": fields[3],
-                "last_handshake": int(fields[4] or 0),
-                "rx": int(fields[5] or 0),
-                "tx": int(fields[6] or 0),
-            }
-        )
-    return peers
+# Nothing the game server sends comes anywhere close.
+MAX_BODY = 1 << 16
 
 
 # ---------------------------------------------------------------------------
@@ -712,15 +679,14 @@ def peer_identity(allowed_ips: str) -> tuple[int, int, str] | None:
     return None
 
 
-def wireguard_peers() -> list[dict]:
-    """Every profile currently configured on wg0, with its counters."""
+def wireguard_peers() -> list[dict] | None:
+    """Every profile currently configured on wg0, with its counters, or None
+    when the interface cannot be read."""
     proc = run(["wg", "show", "wg0", "dump"])
     if proc.returncode != 0:
-        return []
+        return None
     peers = []
-    for index, line in enumerate(proc.stdout.splitlines()):
-        if index == 0:  # the first line describes the interface itself
-            continue
+    for line in proc.stdout.splitlines()[1:]:  # the first one is the interface
         fields = line.split("\t")
         if len(fields) < 8:
             continue
@@ -748,37 +714,21 @@ def configured_peers() -> dict[str, dict]:
     This is what a suspended peer is restored from: removing it from the
     running interface throws its keys away, and the file is where they live.
     """
-    peers: dict[str, dict] = {}
-    current: dict[str, str] = {}
-
-    def store(entry: dict[str, str]) -> None:
-        if not entry.get("PublicKey") or not entry.get("AllowedIPs"):
-            return
-        identity = peer_identity(entry["AllowedIPs"])
-        if identity is None:
-            return
-        _, _, address = identity
-        peers[address] = entry
-
     try:
         with open(WG_CONF) as handle:
-            in_peer = False
-            for raw in handle:
-                line = raw.strip()
-                if line.startswith("["):
-                    if in_peer:
-                        store(current)
-                    current = {}
-                    in_peer = line.lower() == "[peer]"
-                    continue
-                if not in_peer or "=" not in line:
-                    continue
-                key, _, value = line.partition("=")
-                current[key.strip()] = value.strip()
-            if in_peer:
-                store(current)
+            sections = handle.read().split("[Peer]")[1:]
     except OSError as exc:
         log(f"cannot read {WG_CONF}: {exc}")
+        return {}
+    peers: dict[str, dict] = {}
+    for section in sections:
+        entry = {
+            key.strip(): value.strip()
+            for key, _, value in (line.partition("=") for line in section.splitlines())
+        }
+        identity = peer_identity(entry.get("AllowedIPs", ""))
+        if identity is not None and entry.get("PublicKey"):
+            peers[identity[2]] = entry
     return peers
 
 
@@ -792,28 +742,15 @@ def suspend_peer(address: str, entry: dict) -> bool:
 
 
 def resume_peer(address: str, entry: dict) -> bool:
-    args = ["wg", "set", "wg0", "peer", entry["PublicKey"],
-            "allowed-ips", entry["AllowedIPs"]]
-    preshared = entry.get("PresharedKey")
-    proc = None
-    if preshared:
-        # `wg set` reads a preshared key from a file, never from the command
-        # line, so it does not end up in the process list.
-        path = f"/tmp/psk-{address.replace('.', '-')}"
-        try:
-            with open(path, "w") as handle:
-                handle.write(preshared + "\n")
-            os.chmod(path, 0o600)
-            proc = run(args + ["preshared-key", path])
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-    else:
-        proc = run(args)
-    if proc is None or proc.returncode != 0:
-        log(f"could not resume {address}: {proc.stderr.strip() if proc else 'failed'}")
+    # The preshared key goes in through stdin, so it does not end up in the
+    # process list.
+    proc = run(
+        ["wg", "set", "wg0", "peer", entry["PublicKey"],
+         "allowed-ips", entry["AllowedIPs"], "preshared-key", "/dev/stdin"],
+        stdin=entry.get("PresharedKey", "") + "\n",
+    )
+    if proc.returncode != 0:
+        log(f"could not resume {address}: {proc.stderr.strip()}")
         return False
     log(f"restored the VPN profile {address}")
     return True
@@ -826,12 +763,13 @@ def reconcile_peers(desired_suspended: set[str]) -> None:
     with every peer from wg0.conf) drops the suspended ones again on its own.
     """
     declared = configured_peers()
-    if not declared:
+    peers = wireguard_peers()
+    if peers is None:
         return
-    live = {peer["address"] for peer in wireguard_peers()}
-    for address in sorted(desired_suspended & live & set(declared)):
+    live = {peer["address"] for peer in peers}
+    for address in sorted(declared.keys() & live & desired_suspended):
         suspend_peer(address, declared[address])
-    for address in sorted((set(declared) - desired_suspended) - live):
+    for address in sorted(declared.keys() - live - desired_suspended):
         resume_peer(address, declared[address])
 
 
@@ -856,25 +794,16 @@ class AgentHandler(BaseHTTPRequestHandler):
         if self.path.startswith("/health"):
             self._send(200, {"node": NODE, "status": "ok"})
             return
-        if self.path.startswith("/wireguard"):
-            if not self._authorized(self.headers.get("X-Token", "")):
-                self._send(401, {"error": "unauthorized"})
-                return
-            self._send(200, {"peers": wireguard_status()})
-            return
-        if self.path.startswith("/pcap/status"):
-            if not self._authorized(self.headers.get("X-Token", "")):
-                self._send(401, {"error": "unauthorized"})
-                return
+        if not self.path.startswith("/pcap/"):
+            self._send(404, {"error": "not found"})
+        elif not self._authorized(self.headers.get("X-Token", "")):
+            self._send(401, {"error": "unauthorized"})
+        elif self.path.startswith("/pcap/status"):
             self._send(200, pcap_status())
-            return
-        if self.path.startswith("/pcap/download"):
-            if not self._authorized(self.headers.get("X-Token", "")):
-                self._send(401, {"error": "unauthorized"})
-                return
+        elif self.path.startswith("/pcap/download"):
             self._serve_pcap()
-            return
-        self._send(404, {"error": "not found"})
+        else:
+            self._send(404, {"error": "not found"})
 
     def _serve_pcap(self) -> None:
         query = parse_qs(urlparse(self.path).query)
@@ -886,19 +815,23 @@ class AgentHandler(BaseHTTPRequestHandler):
             except ValueError:
                 return None
 
-        start, end = number("from"), number("to")
-        teams = []
-        for chunk in (query.get("teams") or [""])[0].split(","):
-            if chunk.strip().isdigit():
-                teams.append(int(chunk.strip()))
-        conditions = [part for part in (team_bpf(teams),
-                                        (query.get("filter") or [""])[0].strip()) if part]
-        bpf = " and ".join(conditions)
-
         if not PCAP_ENABLED:
             self._send(409, {"error": "capture is not enabled on this node"})
             return
+        start, end = number("from"), number("to")
+        teams = [
+            int(part) for part in query.get("teams", [""])[0].split(",") if part.strip().isdigit()
+        ]
+        custom = query.get("filter", [""])[0].strip()
+        # Parenthesized: `and` binds tighter than an `or` of the user's.
+        conditions = [team_bpf(teams), f"({custom})" if custom else ""]
+        bpf = " and ".join(filter(None, conditions))
+
         files = select_pcap_files(start, end)
+        problem = filter_error(files[0][0], bpf) if files else ""
+        if problem:
+            self._send(400, {"error": problem})
+            return
 
         # Chunked: a slice of a busy game can be hundreds of megabytes, and
         # nothing here should ever hold one in memory.
@@ -934,24 +867,29 @@ class AgentHandler(BaseHTTPRequestHandler):
         try:
             size = stream_filtered_pcap(write, files, bpf, start, end)
             flush()
+            self.wfile.write(b"0\r\n\r\n")
             log(f"served {size} bytes from {len(files)} capture files")
-        except (BrokenPipeError, ConnectionResetError):
-            return
-        finally:
-            try:
-                self.wfile.write(b"0\r\n\r\n")
-            except OSError:
-                pass
+        except Exception as exc:
+            # Without the closing chunk the other side knows it did not get
+            # everything, instead of mistaking half a capture for a whole one.
+            self.close_connection = True
+            if not isinstance(exc, ConnectionError):
+                log(f"capture download interrupted: {exc}")
 
     def do_POST(self):  # noqa: N802
         if not self.path.startswith("/ctfroute"):
             self._send(404, {"error": "not found"})
             return
-        length = int(self.headers.get("Content-Length", "0") or 0)
         try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= MAX_BODY:
+                raise ValueError("body too large")
             payload = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
-            self._send(400, {"error": "invalid json"})
+            if not isinstance(payload, dict):
+                raise ValueError("not an object")
+        except ValueError as exc:
+            self.close_connection = True  # whatever is left was not read
+            self._send(400, {"error": f"invalid request: {exc}"})
             return
         if not self._authorized(payload.get("token", "")):
             self._send(401, {"error": "unauthorized"})

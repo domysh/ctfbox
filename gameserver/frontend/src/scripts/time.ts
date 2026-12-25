@@ -1,62 +1,25 @@
+const UNITS: [string, number][] = [
+    ["days", 86400],
+    ["h", 3600],
+    ["m", 60],
+    ["s", 1],
+];
 
-import dayjs from 'dayjs';
-import utc from 'dayjs/plugin/utc';
-import duration, { Duration } from 'dayjs/plugin/duration';
-import relativeTime from 'dayjs/plugin/relativeTime';
-
-
-dayjs.extend(utc);
-dayjs.extend(duration);
-dayjs.extend(relativeTime);
-
-export const durationToString = (duration: Duration): string => {
-    let result = []
-    
-    if (duration.years() > 0) {
-        result.push(`${duration.years()} years`)
+/** A length of time in words: "1 h, 30 m". */
+export const secondDurationToString = (seconds: number): string => {
+    // Under a second there is no whole unit to show.
+    if (seconds < 1)
+        return seconds > 0 ? `${Math.round(seconds * 1000)} ms` : "0 s";
+    const parts: string[] = [];
+    let rest = Math.floor(seconds);
+    for (const [name, size] of UNITS) {
+        const amount = Math.floor(rest / size);
+        rest %= size;
+        if (amount > 0) parts.push(`${amount} ${name}`);
     }
-    if (duration.months() > 0) {
-        result.push(`${duration.months()} month`)
-    }
-    if (duration.days() > 0) {
-        result.push(`${duration.days()} days`)
-    }
-    if (duration.hours() > 0) {
-        result.push(`${duration.hours()} h`)
-    }
-    if (duration.minutes() > 0) {
-        result.push(`${duration.minutes()} m`)
-    }
-    if (duration.seconds() > 0) {
-        result.push(`${duration.seconds()} s`)
-    }
-    // Anything under a second has no whole component to show, and an empty
-    // string reads as a bug ("1 / " with nothing after it). Say the
-    // milliseconds instead, and call a zero duration what it is.
-    if (result.length === 0) {
-        const millis = Math.round(duration.asMilliseconds())
-        return millis > 0 ? `${millis} ms` : "0 s"
-    }
-    return result.join(", ")
-}
+    return parts.join(", ");
+};
 
-export const secondDurationToString = (duration: number): string => {
-    return durationToString(dayjs.duration(duration, "s"))
-}
-
-export const getDeltaDurationTextFromNow = (lastUpdate:string|null) => {
-    if(!lastUpdate) return "never"
-    return durationToString(dayjs.duration(dayjs.utc().diff(dayjs.utc(lastUpdate)))) + " ago";
-}
-
-export const getDateFormatted = (date:string) => {
-    return dayjs(getLocalizedISO((date))).format("DD/MM/YYYY HH:mm:ss")
-}
-
-export const getDateSmallFormatted = (date:string) => {
-    return dayjs(getLocalizedISO((date))).format("DD/MM HH:mm:ss")
-}
-
-export const getLocalizedISO = (date:string) => {
-    return dayjs.utc(date).local().toISOString()
-}
+/** A moment in the local time zone: "24/12/2026, 15:30:00". */
+export const formatDate = (date: string): string =>
+    new Date(date).toLocaleString("en-GB");

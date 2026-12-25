@@ -24,19 +24,18 @@ import {
     useAdminTeams,
 } from "../../scripts/admin";
 
-const patchTeam = (id: number, body: object) =>
-    adminSend(`/teams/${id}`, "PATCH", body);
-
-const resetVM = (id: number) => adminSend(`/teams/${id}/reset-vm`, "POST");
-
 const TeamRow = ({ team }: { team: AdminTeam }) => {
     const [name, setName] = useState(team.name);
     const [image, setImage] = useState(team.image);
     const [reason, setReason] = useState(team.ban_reason);
     const [showToken, setShowToken] = useState(false);
 
-    const mutate = useAdminMutation((body: object) => patchTeam(team.id, body));
-    const reset = useAdminMutation(() => resetVM(team.id));
+    const mutate = useAdminMutation((body: object) =>
+        adminSend(`/teams/${team.id}`, "PATCH", body),
+    );
+    const reset = useAdminMutation(() =>
+        adminSend(`/teams/${team.id}/reset-vm`, "POST"),
+    );
     const dirty = name !== team.name || image !== team.image;
 
     // A reset throws away everything the team built on its box, so it asks
@@ -55,7 +54,7 @@ const TeamRow = ({ team }: { team: AdminTeam }) => {
             ),
             labels: { confirm: "Reset the box", cancel: "Cancel" },
             confirmProps: { color: "red" },
-            onConfirm: () => reset.mutate(undefined as never),
+            onConfirm: () => reset.mutate(),
         });
 
     return (
@@ -95,7 +94,7 @@ const TeamRow = ({ team }: { team: AdminTeam }) => {
                     >
                         {showToken ? <FaEyeSlash /> : <FaEye />}
                     </ActionIcon>
-                    <Tooltip label="Rotate the submission token">
+                    <Tooltip label="Rotate the submission token (the box keeps its root password)">
                         <ActionIcon
                             variant="subtle"
                             color="orange"
@@ -168,11 +167,6 @@ const TeamRow = ({ team }: { team: AdminTeam }) => {
                         </ActionIcon>
                     </Tooltip>
                 </Group>
-                {reset.isError && (
-                    <Text size="xs" c="orange" mt={4} maw={260}>
-                        {(reset.error as Error).message}
-                    </Text>
-                )}
                 {reset.isSuccess && (
                     <Text size="xs" c="teal" mt={4}>
                         Rebuilding, it takes a few minutes.
@@ -188,7 +182,7 @@ export const TeamsPanel = () => {
 
     if (teams.isLoading) return <Text>Loading teams...</Text>;
     if (teams.isError)
-        return <Text c="red">{(teams.error as Error).message}</Text>;
+        return <Text c="red">{teams.error.message}</Text>;
 
     return (
         <Card withBorder padding="md">

@@ -1,6 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 
-const baseUrl = import.meta.env.DEV ? "http://127.0.0.1:8888" : "";
+/** Where the game server is: next to the page, unless this is a dev server.
+ *  The control room only answers through an admin VPN profile, so working on it
+ *  takes VITE_API_URL=http://10.10.0.1. */
+export const API_URL: string =
+    import.meta.env.VITE_API_URL ??
+    (import.meta.env.DEV ? "http://127.0.0.1:8888" : "");
+
+const getJson = async <T,>(path: string): Promise<T> => {
+    const response = await fetch(API_URL + path);
+    if (!response.ok) throw new Error(`${path}: ${response.statusText}`);
+    return response.json();
+};
 
 export type TeamStatusInfo = {
     id: number;
@@ -88,7 +100,7 @@ type TeamScoreboardDetails = {
 }[];
 
 type ChartInfo = {
-    rounds: number;
+    round: number;
     scores: {
         team: string;
         score: number;
@@ -98,10 +110,7 @@ type ChartInfo = {
 export const useStatusQuery = () =>
     useQuery({
         queryKey: ["status"],
-        queryFn: async () =>
-            (await fetch(baseUrl + "/api/status").then((c) =>
-                c.json(),
-            )) as Status,
+        queryFn: () => getJson<Status>("/api/status"),
         refetchInterval: 1000 * 3,
         refetchIntervalInBackground: true,
         staleTime: 1000 * 3,
@@ -110,43 +119,50 @@ export const useStatusQuery = () =>
 export const useScoreboardQuery = () =>
     useQuery({
         queryKey: ["scoreboard"],
-        queryFn: async () =>
-            (await fetch(baseUrl + "/api/scoreboard").then((c) =>
-                c.json(),
-            )) as Scoreboard,
+        queryFn: () => getJson<Scoreboard>("/api/scoreboard"),
     });
 
 export const useTeamQuery = (teamId: string) =>
     useQuery({
         queryKey: ["scoreboard", "team", teamId],
-        queryFn: async () =>
-            (await fetch(baseUrl + `/api/team/${teamId}`).then((c) =>
-                c.json(),
-            )) as TeamScoreboardDetails,
+        queryFn: () => getJson<TeamScoreboardDetails>(`/api/team/${teamId}`),
     });
 
 export const useChartQuery = () =>
     useQuery({
         queryKey: ["scoreboard", "chart"],
-        queryFn: async () =>
-            (await fetch(baseUrl + "/api/chart").then((c) =>
-                c.json(),
-            )) as ChartInfo,
+        queryFn: () => getJson<ChartInfo>("/api/chart"),
     });
 
 export const useAnnouncementsQuery = () =>
     useQuery({
         queryKey: ["announcements"],
-        queryFn: async () =>
-            (await fetch(baseUrl + "/api/announcements").then((c) =>
-                c.json(),
-            )) as PublicAnnouncement[],
-        refetchInterval: 1000 * 20,
+        queryFn: () => getJson<PublicAnnouncement[]>("/api/announcements"),
+        refetchInterval: 1000 * 15,
     });
 
+/** Finds a team from the address of its vulnbox. */
 export const useTeamSolver = () => {
-    const configData = useStatusQuery();
-    return (host: string) => {
-        return configData.data?.teams.find((t) => t.host == host);
-    };
+    const teams = useStatusQuery().data?.teams;
+    return useMemo(() => {
+        const byHost = new Map(teams?.map((team) => [team.host, team]));
+        return (host: string) => byHost.get(host);
+    }, [teams]);
 };
+
+/** The name of a team from its id; `nobody` is what a negative one means. */
+export const useTeamName = (nobody = "-") => {
+    const teams = useStatusQuery().data?.teams;
+    return useMemo(() => {
+        const names = new Map(teams?.map((team) => [team.id, team.name]));
+        return (id: number) =>
+            id < 0 ? nobody : (names.get(id) ?? `Team ${id}`);
+    }, [teams, nobody]);
+};
+
+/** Every team, ready for a Select. */
+export const useTeamOptions = () =>
+    (useStatusQuery().data?.teams ?? []).map((team) => ({
+        value: String(team.id),
+        label: `${team.id} — ${team.name}`,
+    }));

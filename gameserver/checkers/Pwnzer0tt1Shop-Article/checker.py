@@ -1,48 +1,33 @@
 #!/usr/bin/env python3
 
 import random
-import string
-import requests
-import names
+
 import checklib
-from store_utils import *
-
-data = checklib.get_data()
-action = data["action"]
-service_addr = data["host"]
-
-
-def random_psw():
-    return "".join(random.choices(string.ascii_letters + string.digits, k=24))
+import names
+from store_utils import (
+    buy_article, get_article, login_user, logout_user, random_string, register_user,
+    sell_article, token_login, user_info,
+)
 
 
 def check_sla():
-    username = random_psw()
-    password = random_psw()
-    email = names.email_gen()
-    user = register_user(username, password, email)
+    username = random_string()
+    password = random_string()
+    user = register_user(username, password, names.email_gen())
 
-    test_article_title = names.get_random_name()
-    test_article_description = random_psw()
-    test_article_price = random.randint(1, 100)
-    test_article_secret = random_psw()
+    title = names.get_random_name()
+    description = random_string()
+    price = random.randint(1, 100)
+    secret = random_string()
+    article_id = sell_article(title, description, price, secret)["id"]
 
-    added_article = shell_article(
-        test_article_title,
-        test_article_description,
-        test_article_price,
-        test_article_secret,
-    )
-
-    article = get_article(added_article["id"])
-
-    if article == None:
+    article = get_article(article_id)
+    if article is None:
         checklib.quit(checklib.Status.ERROR, "Added article not found")
-
     if (
-        article["title"] != test_article_title
-        or article["description"] != test_article_description
-        or article["price"] != test_article_price
+        article["title"] != title
+        or article["description"] != description
+        or article["price"] != price
     ):
         checklib.quit(checklib.Status.ERROR, "Article data mismatch")
 
@@ -53,78 +38,38 @@ def check_sla():
     login_user(username, password)
     logout_user()
 
-    username = random_psw()
-    password = random_psw()
-    email = names.email_gen()
-    user = register_user(username, password, email)
-
-    if not buy_article(added_article["id"]):
+    buyer = register_user(random_string(), random_string(), names.email_gen())
+    if not buy_article(article_id):
         checklib.quit(checklib.Status.ERROR, "Failed to buy article")
-
-    updated_user = user_info()
-
-    if updated_user["wallet"] != user["wallet"] - test_article_price:
+    if user_info()["wallet"] != buyer["wallet"] - price:
         checklib.quit(checklib.Status.ERROR, "Wallet not updated correctly")
 
-    article = get_article(added_article["id"])
-    if article["secret"] != test_article_secret:
+    article = get_article(article_id)
+    if article is None or article.get("secret") != secret:
         checklib.quit(checklib.Status.ERROR, "Article secret mismatch")
 
-    checklib.quit(checklib.Status.OK)
 
-
-def put_flag():
-    flag = data["flag"]
-
-    username = random_psw()
-    password = random_psw()
-    email = names.email_gen()
-    flag_user = register_user(username, password, email)
-    article = shell_article(
-        names.get_random_name(),
-        names.get_random_name(),
-        random.randint(1000, 1000000),
-        flag,
+def put_flag(flag):
+    password = random_string()
+    user = register_user(random_string(), password, names.email_gen())
+    article = sell_article(
+        names.get_random_name(), names.get_random_name(), random.randint(1000, 1000000), flag
     )
-    flag_user["password"] = password
-
-    checklib.save_flag_data(flag, {"article": article, "user": flag_user})
+    checklib.save_flag_data(flag, {"article": article, "user": {**user, "password": password}})
     checklib.post_flag_id({"article_id": article["id"]})
 
-    checklib.quit(checklib.Status.OK)
 
-
-def get_flag():
-    flag = data["flag"]
+def get_flag(flag):
     flag_data = checklib.get_flag_data(flag)
     user = flag_data["user"]
-    article = flag_data["article"]
 
     login_user(user["username"], user["password"])
-    article = get_article(article["id"])
-
-    if article == None:
+    article = get_article(flag_data["article"]["id"])
+    if article is None:
         checklib.quit(checklib.Status.DOWN, "Article not found")
-
-    if article["secret"] != flag:
+    if article.get("secret") != flag:
         checklib.quit(checklib.Status.DOWN, "No flag in article secret")
-
-    checklib.quit(checklib.Status.OK)
-
-
-def main():
-    try:
-        if action == checklib.Action.CHECK_SLA.name:
-            check_sla()
-        elif action == checklib.Action.PUT_FLAG.name:
-            put_flag()
-        elif action == checklib.Action.GET_FLAG.name:
-            get_flag()
-    except (requests.RequestException, requests.HTTPError) as e:
-        checklib.quit(checklib.Status.DOWN, "Request error", str(e))
-    except KeyError:
-        checklib.quit(checklib.Status.ERROR, "Unexpected response", str(e))
 
 
 if __name__ == "__main__":
-    main()
+    checklib.run(check_sla, put_flag, get_flag)

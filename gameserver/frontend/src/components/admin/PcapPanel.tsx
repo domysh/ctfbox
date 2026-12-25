@@ -17,7 +17,7 @@ import {
 import { useState } from "react";
 import { FaDownload } from "react-icons/fa6";
 import { formatBytes, pcapDownloadUrl, usePcapStatus } from "../../scripts/admin";
-import { useStatusQuery } from "../../scripts/query";
+import { useTeamOptions } from "../../scripts/query";
 
 type RangeMode = "all" | "rounds" | "minutes" | "interval";
 
@@ -33,7 +33,7 @@ const stamp = (seconds: number | null) =>
 
 export const PcapPanel = () => {
     const pcap = usePcapStatus();
-    const status = useStatusQuery();
+    const teamOptions = useTeamOptions();
     const [mode, setMode] = useState<RangeMode>("minutes");
     const [teams, setTeams] = useState<string[]>([]);
     const [minutes, setMinutes] = useState<number | string>(10);
@@ -59,7 +59,8 @@ export const PcapPanel = () => {
             if (from) params.from = new Date(from).toISOString();
             if (to) params.to = new Date(to).toISOString();
         }
-        window.location.href = pcapDownloadUrl(params);
+        // In a tab of its own: a refusal must not take the panel away.
+        window.open(pcapDownloadUrl(params), "_blank");
     };
 
     return (
@@ -156,6 +157,7 @@ export const PcapPanel = () => {
                             w={140}
                             min={1}
                             max={1440}
+                            allowDecimal={false}
                             label="Minutes"
                             value={minutes}
                             onChange={setMinutes}
@@ -167,6 +169,7 @@ export const PcapPanel = () => {
                                 size="xs"
                                 w={120}
                                 min={0}
+                                allowDecimal={false}
                                 label="From round"
                                 value={fromRound}
                                 onChange={setFromRound}
@@ -175,6 +178,7 @@ export const PcapPanel = () => {
                                 size="xs"
                                 w={120}
                                 min={0}
+                                allowDecimal={false}
                                 label="To round"
                                 value={toRound}
                                 onChange={setToRound}
@@ -210,10 +214,7 @@ export const PcapPanel = () => {
                         clearable
                         value={teams}
                         onChange={setTeams}
-                        data={(status.data?.teams ?? []).map((team) => ({
-                            value: String(team.id),
-                            label: `${team.id} — ${team.name}`,
-                        }))}
+                        data={teamOptions}
                     />
                     <TextInput
                         size="xs"

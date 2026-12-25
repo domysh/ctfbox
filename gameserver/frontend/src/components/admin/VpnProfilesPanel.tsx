@@ -15,12 +15,12 @@ import { useMemo, useState } from "react";
 import { FaChevronDown, FaChevronRight } from "react-icons/fa6";
 import {
     PeerProfile,
+    adminSend,
     formatBytes,
-    suspendProfile,
     useAdminMutation,
     usePeerTraffic,
 } from "../../scripts/admin";
-import { useStatusQuery } from "../../scripts/query";
+import { useTeamName } from "../../scripts/query";
 
 /** How long ago a profile last spoke to the router, in words. */
 const sinceHandshake = (handshake: number) => {
@@ -106,22 +106,14 @@ const ProfileRow = ({
 
 export const VpnProfilesPanel = ({ minutes }: { minutes: number }) => {
     const peers = usePeerTraffic(minutes);
-    const status = useStatusQuery();
+    const teamName = useTeamName("Organizers");
     const [open, setOpen] = useState<Record<number, boolean>>({});
     const [pending, setPending] = useState<string | null>(null);
 
     const toggle = useAdminMutation(
         ({ address, suspended }: { address: string; suspended: boolean }) =>
-            suspendProfile(address, suspended),
-        ["admin"],
+            adminSend(`/vpn/profiles/${address}/suspend`, "POST", { suspended }),
     );
-
-    const teamName = useMemo(() => {
-        const map = new Map<number, string>();
-        for (const team of status.data?.teams ?? []) map.set(team.id, team.name);
-        return (id: number) =>
-            id < 0 ? "Organizers" : map.get(id) ?? `Team ${id}`;
-    }, [status.data]);
 
     const suspended = useMemo(
         () => new Set(peers.data?.suspended ?? []),
@@ -281,11 +273,6 @@ export const VpnProfilesPanel = ({ minutes }: { minutes: number }) => {
                 </Table>
             </Table.ScrollContainer>
 
-            {toggle.isError && (
-                <Text size="sm" c="orange" mt="xs">
-                    {(toggle.error as Error)?.message}
-                </Text>
-            )}
             {suspended.size > 0 && (
                 <Text size="xs" c="dimmed" mt="xs">
                     Suspended right now:{" "}

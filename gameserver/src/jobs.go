@@ -31,7 +31,6 @@ type Job struct {
 
 	result   chan JobResult
 	attempts int
-	index    int
 }
 
 // JobResult is what a worker reports back.
@@ -47,8 +46,8 @@ type jobHeap []*Job
 
 func (h jobHeap) Len() int            { return len(h) }
 func (h jobHeap) Less(i, j int) bool  { return h[i].NotBefore.Before(h[j].NotBefore) }
-func (h jobHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i]; h[i].index = i; h[j].index = j }
-func (h *jobHeap) Push(x interface{}) { job := x.(*Job); job.index = len(*h); *h = append(*h, job) }
+func (h jobHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *jobHeap) Push(x interface{}) { *h = append(*h, x.(*Job)) }
 func (h *jobHeap) Pop() interface{} {
 	old := *h
 	n := len(old)
@@ -72,7 +71,6 @@ type Dispatcher struct {
 	pending  jobHeap
 	inflight map[int64]*leasedJob
 	nextID   int64
-	closed   bool
 
 	persist chan persistEvent
 }
@@ -81,17 +79,28 @@ type persistEvent struct {
 	job    *Job
 	result *JobResult
 	state  string
+	worker string
 }
 
 var dispatcher = newDispatcher()
 
 func newDispatcher() *Dispatcher {
-	d := &Dispatcher{
+	return &Dispatcher{
 		inflight: make(map[int64]*leasedJob),
-		persist:  make(chan persistEvent, 8192),
+		// Ids must not repeat across restarts: check_jobs keeps the old rows, and
+		// a remote worker may still report a job of the previous run.
+		nextID:  time.Now().UnixMilli(),
+		persist: make(chan persistEvent, 8192),
 	}
-	heap.Init(&d.pending)
-	return d
+}
+
+// record hands an event to the persister. If it cannot keep up the event is
+// lost: bookkeeping must never block the game.
+func (d *Dispatcher) record(ev persistEvent) {
+	select {
+	case d.persist <- ev:
+	default:
+	}
 }
 
 // Submit enqueues a job and returns the channel the result will be delivered on.
@@ -105,28 +114,24 @@ func (d *Dispatcher) Submit(job *Job) chan JobResult {
 	heap.Push(&d.pending, job)
 	d.mu.Unlock()
 
-	select {
-	case d.persist <- persistEvent{job: job, state: "queued"}:
-	default: // never block the game on bookkeeping
-	}
+	d.record(persistEvent{job: job, state: "queued"})
 	return job.result
 }
 
 // Claim hands at most max ready jobs to a worker, waiting up to wait for work
 // to show up (long polling keeps remote workers responsive without hammering
-// the control node).
-func (d *Dispatcher) Claim(worker string, max int, wait time.Duration) []*Job {
-	if max <= 0 {
-		return nil
-	}
+// the control node). It gives up when ctx does: jobs handed to a worker that
+// hung up would sit there until their lease expires.
+func (d *Dispatcher) Claim(ctx context.Context, worker string, max int, wait time.Duration) []*Job {
 	deadline := time.Now().Add(wait)
-	for {
+	for ctx.Err() == nil {
 		claimed := d.tryClaim(worker, max)
 		if len(claimed) > 0 || time.Now().After(deadline) {
 			return claimed
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	return nil
 }
 
 func (d *Dispatcher) tryClaim(worker string, max int) []*Job {
@@ -148,13 +153,7 @@ func (d *Dispatcher) tryClaim(worker string, max int) []*Job {
 		}
 		d.inflight[next.ID] = &leasedJob{job: next, worker: worker, expires: expires}
 		claimed = append(claimed, next)
-	}
-
-	for _, job := range claimed {
-		select {
-		case d.persist <- persistEvent{job: job, state: "running"}:
-		default:
-		}
+		d.record(persistEvent{job: next, state: "running", worker: registry.NameOf(worker)})
 	}
 	return claimed
 }
@@ -172,27 +171,15 @@ func (d *Dispatcher) Complete(res JobResult) {
 		log.Debugf("Result for unknown/expired job %v from %v", res.JobID, res.Worker)
 		return
 	}
-	select {
-	case leased.job.result <- res:
-	default:
-	}
-	select {
-	case d.persist <- persistEvent{job: leased.job, result: &res, state: "done"}:
-	default:
-	}
+	d.deliver(leased.job, res, "done")
 }
 
-// fail resolves a job without a worker (timeout, lost worker, cancelled round).
-func (d *Dispatcher) fail(job *Job, status int, message string) {
-	res := JobResult{JobID: job.ID, Status: status, Message: message, Worker: ""}
+func (d *Dispatcher) deliver(job *Job, res JobResult, state string) {
 	select {
 	case job.result <- res:
 	default:
 	}
-	select {
-	case d.persist <- persistEvent{job: job, result: &res, state: "lost"}:
-	default:
-	}
+	d.record(persistEvent{job: job, result: &res, state: state, worker: res.Worker})
 }
 
 // Reap requeues the jobs of workers that went away and kills the ones that ran
@@ -239,7 +226,11 @@ func (d *Dispatcher) Reap() {
 	d.mu.Unlock()
 
 	for _, job := range expired {
-		d.fail(job, KILLED, "Checker timeout (no worker completed the job in time)")
+		d.deliver(job, JobResult{
+			JobID:   job.ID,
+			Status:  KILLED,
+			Message: "Checker timeout (no worker completed the job in time)",
+		}, "lost")
 	}
 	if len(requeue) > 0 {
 		log.Warningf("Requeued %d checker jobs from lost workers", len(requeue))
@@ -282,19 +273,18 @@ func (d *Dispatcher) runPersister() {
 			inserts = inserts[:0]
 		}
 		for _, ev := range updates {
-			q := conn.NewUpdate().Model((*db.CheckJob)(nil)).Where("id = ?", ev.job.ID).Set("state = ?", ev.state)
-			switch ev.state {
-			case "running":
+			q := conn.NewUpdate().Model((*db.CheckJob)(nil)).Where("id = ?", ev.job.ID).
+				Set("state = ?", ev.state)
+			if ev.worker != "" { // a lost job keeps the worker that lost it
+				q = q.Set("worker = ?", ev.worker)
+			}
+			if ev.result == nil {
 				q = q.Set("started_at = ?", time.Now())
-			default:
-				if ev.result != nil {
-					now := time.Now()
-					q = q.Set("finished_at = ?", now).
-						Set("status = ?", ev.result.Status).
-						Set("message = ?", truncate(ev.result.Message, 512)).
-						Set("worker = ?", ev.result.Worker).
-						Set("duration_ms = ?", ev.result.DurationMs)
-				}
+			} else {
+				q = q.Set("finished_at = ?", time.Now()).
+					Set("status = ?", ev.result.Status).
+					Set("message = ?", truncate(ev.result.Message, 512)).
+					Set("duration_ms = ?", ev.result.DurationMs)
 			}
 			if _, err := q.Exec(ctx); err != nil {
 				log.Debugf("Error updating check job %v: %v", ev.job.ID, err)

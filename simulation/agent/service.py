@@ -158,13 +158,12 @@ class ControlHandler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):  # noqa: N802
-        global patched, broken, slow
         length = int(self.headers.get("Content-Length", "0") or 0)
         try:
             data = json.loads(self.rfile.read(length) or b"{}")
         except json.JSONDecodeError:
             data = {}
-        for key, value in (("patched", None), ("broken", None), ("slow", None)):
+        for key in ("patched", "broken", "slow"):
             if key in data:
                 globals()[key] = bool(data[key])
         log(f"state: patched={patched} broken={broken} slow={slow}")

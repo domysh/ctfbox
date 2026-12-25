@@ -22,11 +22,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Error loading config: %v", err)
 	}
-	if conf.Debug {
-		log.SetLogLevel("debug")
-	} else {
-		log.SetLogLevel("info")
-	}
+	log.SetDebug(conf.Debug)
 
 	if role := os.Getenv("CTFBOX_ROLE"); role != "" {
 		processRole = role
@@ -35,12 +31,17 @@ func main() {
 		processNode = node
 	}
 
-	initRand()
-
 	if processRole == "worker" {
 		log.Infof("Starting CTFBox checker worker node %v", processNode)
 		runWorkerMode()
 		return
+	}
+
+	if err := conf.loadTopology(); err != nil {
+		log.Fatalf("Invalid NODES value: %v", err)
+	}
+	if conf.Token == "" {
+		log.Warningf("gameserver_token is empty: checkers and routers cannot authenticate")
 	}
 
 	db.InitDB()
@@ -53,7 +54,6 @@ func main() {
 	startDispatcher()
 	startTrafficPruner(24 * time.Hour)
 	startSubmissionLogger(24 * time.Hour)
-	applyNetworkBans()
 	if !strings.EqualFold(os.Getenv("CTFBOX_EMBEDDED_WORKER"), "0") {
 		startEmbeddedWorker()
 	} else {
@@ -67,10 +67,7 @@ func main() {
 	go checkerRoutine()
 
 	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt)
-	signal.Notify(stop, syscall.SIGTERM)
-	signal.Notify(stop, syscall.SIGINT)
-	signal.Notify(stop, syscall.SIGQUIT)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 	log.Infof("Game Server is now running. Press CTRL-C to exit.")
 	<-stop
 }

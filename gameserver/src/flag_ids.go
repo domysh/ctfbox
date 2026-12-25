@@ -1,65 +1,37 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"game/db"
-	"game/log"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"game/db"
+	"game/log"
+
 	"github.com/gorilla/mux"
 )
 
-// Struttura per la cache completa dei flag ID
-var (
-	// Mantiene la cache completa come struttura dati
-	flagIDsCompleteCache struct {
-		sync.RWMutex
-		data      map[string]map[string]map[string]interface{} // struttura dati in memoria
-		jsonData  []byte                                       // rappresentazione JSON per risposta rapida
-		timestamp time.Time                                    // per tracciare l'ultimo aggiornamento
-	}
+// flagIDTree is service -> team id -> round -> flag id, the shape the players get.
+type flagIDTree map[string]map[string]map[string]interface{}
 
-	// Cache per risposte filtrate già generate
-	flagIDsFilteredCache struct {
-		sync.RWMutex
-		cache map[string][]byte
-	}
-)
-
-// Funzione per inizializzare le cache
-func init() {
-	flagIDsCompleteCache.data = make(map[string]map[string]map[string]interface{})
-	flagIDsFilteredCache.cache = make(map[string][]byte)
+// flagIDsCache holds the flag ids of every round that can still be attacked. The
+// filters are applied to it on the fly: caching each combination of them would
+// let the players decide how much memory we use.
+var flagIDsCache struct {
+	sync.Mutex
+	data flagIDTree
+	json []byte
 }
 
-// Funzione per generare la chiave di cache basata sui parametri di query
-func getFlagIDsCacheKey(service, team string, round *uint) string {
-	if round == nil {
-		return fmt.Sprintf("%s:%s:nil", service, team)
-	}
-	return fmt.Sprintf("%s:%s:%d", service, team, *round)
-}
-
-// Funzione per invalidare la cache dei flag IDs
 func invalidateFlagIDsCache() {
-	// Azzera la cache completa
-	flagIDsCompleteCache.Lock()
-	flagIDsCompleteCache.data = make(map[string]map[string]map[string]interface{})
-	flagIDsCompleteCache.jsonData = nil
-	flagIDsCompleteCache.Unlock()
-
-	// Azzera la cache filtrata
-	flagIDsFilteredCache.Lock()
-	flagIDsFilteredCache.cache = make(map[string][]byte)
-	flagIDsFilteredCache.Unlock()
-
-	log.Debugf("Flag IDs cache invalidated")
+	flagIDsCache.Lock()
+	flagIDsCache.data = nil
+	flagIDsCache.json = nil
+	flagIDsCache.Unlock()
 }
 
 type FlagIDSub struct {
@@ -70,21 +42,22 @@ type FlagIDSub struct {
 	FlagID    interface{} `json:"flagId"`
 }
 
-//Needed to save on postgres also string, numbers ecc... that are not directly supported by jsonb type
-
 func submitFlagID(w http.ResponseWriter, r *http.Request) {
-	var ctx context.Context = context.Background()
-	jsonDecoder := json.NewDecoder(r.Body)
+	ctx := r.Context()
 	var sub FlagIDSub
-	if err := jsonDecoder.Decode(&sub); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&sub); err != nil {
 		http.Error(w, "Invalid request", http.StatusBadRequest)
 		log.Errorf("Error decoding flag_id: %v", err)
 		return
 	}
 
-	if sub.Token != conf.Token || sub.ServiceID == "" || sub.TeamID == "" || sub.FlagID == "" {
+	if !validClusterToken(sub.Token) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if sub.ServiceID == "" || sub.TeamID == "" || sub.FlagID == "" {
 		http.Error(w, "Invalid request", http.StatusBadRequest)
-		log.Errorf("Error: invalid flag_id submission: %+v", sub)
+		log.Errorf("Error: invalid flag_id submission of team %q on %q", sub.TeamID, sub.ServiceID)
 		return
 	}
 
@@ -100,7 +73,7 @@ func submitFlagID(w http.ResponseWriter, r *http.Request) {
 	}
 	team := teamInfo.IP
 
-	var associatedFlag = new(db.Flag)
+	associatedFlag := new(db.Flag)
 	if err := conn.NewSelect().Model(associatedFlag).Where("team = ? and round = ? and service = ?", team, sub.Round, sub.ServiceID).Scan(ctx); err != nil {
 		http.Error(w, "Invalid request", http.StatusBadRequest)
 		log.Errorf("Error: invalid flag_id submission: %v", err)
@@ -113,303 +86,124 @@ func submitFlagID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Invalida la cache quando viene aggiunto un nuovo flag ID
 	invalidateFlagIDsCache()
 
 	log.Debugf("Received flag_id %v from %v:%v (%v) in round %v",
 		sub.FlagID, sub.TeamID, team, sub.ServiceID, sub.Round)
 }
 
-// Funzione per ottenere o aggiornare la cache completa
-func getOrUpdateCompleteCache(ctx context.Context, currentRound int) (map[string]map[string]map[string]interface{}, []byte, error) {
-	flagIDsCompleteCache.RLock()
-	// Verifica se la cache è già popolata
-	if flagIDsCompleteCache.jsonData != nil {
-		data := flagIDsCompleteCache.data
-		jsonData := flagIDsCompleteCache.jsonData
-		flagIDsCompleteCache.RUnlock()
-		return data, jsonData, nil
-	}
-	flagIDsCompleteCache.RUnlock()
-
-	// Dobbiamo ricostruire la cache
-	flagIDsCompleteCache.Lock()
-	defer flagIDsCompleteCache.Unlock()
-
-	// Controlla nuovamente dopo aver ottenuto il lock esclusivo
-	if flagIDsCompleteCache.jsonData != nil {
-		return flagIDsCompleteCache.data, flagIDsCompleteCache.jsonData, nil
+// attackableFlagIDs returns the cached tree together with its JSON rendering. The
+// tree is shared: it must not be modified.
+func attackableFlagIDs(ctx context.Context, currentRound int) (flagIDTree, []byte, error) {
+	flagIDsCache.Lock()
+	defer flagIDsCache.Unlock()
+	if flagIDsCache.json != nil {
+		return flagIDsCache.data, flagIDsCache.json, nil
 	}
 
-	// Recupera tutti i flag validi dal database
-	validFlags := make([]db.Flag, 0)
-	if err := conn.NewSelect().Model(&validFlags).Where("? - round < ? and round <= ?", currentRound, gs.Settings().FlagExpireTicks, currentRound).Scan(ctx); err != nil {
+	flags := make([]db.Flag, 0)
+	if err := conn.NewSelect().Model(&flags).
+		Where("? - round < ? AND round <= ?", currentRound, gs.Settings().FlagExpireTicks, currentRound).
+		Scan(ctx); err != nil {
 		return nil, nil, err
 	}
-
-	// Costruisci la struttura dati in memoria
-	flagIDs := make(map[string]map[string]map[string]interface{})
-	for _, flag := range validFlags {
+	tree := make(flagIDTree)
+	for _, flag := range flags {
 		if flag.ExternalFlagId.K == nil {
 			continue
 		}
-		if _, ok := flagIDs[flag.Service]; !ok {
-			flagIDs[flag.Service] = make(map[string]map[string]interface{})
+		team := strconv.Itoa(extractTeamID(flag.Team))
+		if tree[flag.Service] == nil {
+			tree[flag.Service] = make(map[string]map[string]interface{})
 		}
-		flagTeamId := fmt.Sprintf("%d", extractTeamID(flag.Team))
-		if _, ok := flagIDs[flag.Service][flagTeamId]; !ok {
-			flagIDs[flag.Service][flagTeamId] = make(map[string]interface{}, 0)
+		if tree[flag.Service][team] == nil {
+			tree[flag.Service][team] = make(map[string]interface{})
 		}
-
-		flagIDs[flag.Service][flagTeamId][fmt.Sprintf("%d", flag.Round)] = flag.ExternalFlagId.K
+		tree[flag.Service][team][strconv.FormatUint(uint64(flag.Round), 10)] = flag.ExternalFlagId.K
 	}
 
-	// Genera la rappresentazione JSON
-	var responseBuffer bytes.Buffer
-	enc := json.NewEncoder(&responseBuffer)
-	if err := enc.Encode(flagIDs); err != nil {
+	rendered, err := json.Marshal(tree)
+	if err != nil {
 		return nil, nil, err
 	}
-
-	// Aggiorna la cache
-	flagIDsCompleteCache.data = flagIDs
-	flagIDsCompleteCache.jsonData = responseBuffer.Bytes()
-	flagIDsCompleteCache.timestamp = time.Now()
-
-	return flagIDs, flagIDsCompleteCache.jsonData, nil
+	flagIDsCache.data = tree
+	flagIDsCache.json = rendered
+	return tree, rendered, nil
 }
 
-// Funzione per filtrare i dati dalla cache completa
-func filterCacheData(completeData map[string]map[string]map[string]interface{},
-	serviceFilter string, teamFilter string, roundFilter *uint) map[string]map[string]map[string]interface{} {
-
-	result := make(map[string]map[string]map[string]interface{})
-
-	// Filtra per servizio se specificato
-	if serviceFilter != "" {
-		if serviceData, ok := completeData[serviceFilter]; ok {
-			result[serviceFilter] = make(map[string]map[string]interface{})
-
-			// Filtra per team se specificato
-			if teamFilter != "" {
-				teamID := fmt.Sprintf("%d", extractTeamID(teamFilter))
-				if teamData, ok := serviceData[teamID]; ok {
-					result[serviceFilter][teamID] = make(map[string]interface{})
-
-					// Filtra per round se specificato
-					if roundFilter != nil {
-						roundStr := fmt.Sprintf("%d", *roundFilter)
-						if flagValue, ok := teamData[roundStr]; ok {
-							result[serviceFilter][teamID][roundStr] = flagValue
-						}
-					} else {
-						// Copia tutti i round
-						for round, flagValue := range teamData {
-							result[serviceFilter][teamID][round] = flagValue
-						}
-					}
-				}
-			} else {
-				// Nessun filtro team, copia tutti i team per questo servizio
-				for teamID, teamData := range serviceData {
-					result[serviceFilter][teamID] = make(map[string]interface{})
-
-					// Filtra per round se specificato
-					if roundFilter != nil {
-						roundStr := fmt.Sprintf("%d", *roundFilter)
-						if flagValue, ok := teamData[roundStr]; ok {
-							result[serviceFilter][teamID][roundStr] = flagValue
-						}
-					} else {
-						// Copia tutti i round
-						for round, flagValue := range teamData {
-							result[serviceFilter][teamID][round] = flagValue
-						}
-					}
+// filter keeps the entries matching every non empty argument. Services and teams
+// that match stay there even when nothing is left inside them.
+func (tree flagIDTree) filter(service, team, round string) flagIDTree {
+	result := make(flagIDTree)
+	for serviceName, teams := range tree {
+		if service != "" && serviceName != service {
+			continue
+		}
+		result[serviceName] = make(map[string]map[string]interface{})
+		for teamID, rounds := range teams {
+			if team != "" && teamID != team {
+				continue
+			}
+			if round != "" {
+				all := rounds
+				rounds = make(map[string]interface{})
+				if flagID, ok := all[round]; ok {
+					rounds[round] = flagID
 				}
 			}
+			result[serviceName][teamID] = rounds
 		}
-	} else if teamFilter != "" {
-		// Filtro solo per team
-		teamID := fmt.Sprintf("%d", extractTeamID(teamFilter))
-
-		// Cerca in tutti i servizi
-		for serviceName, serviceData := range completeData {
-			if teamData, ok := serviceData[teamID]; ok {
-				if _, ok := result[serviceName]; !ok {
-					result[serviceName] = make(map[string]map[string]interface{})
-				}
-				result[serviceName][teamID] = make(map[string]interface{})
-
-				// Filtra per round se specificato
-				if roundFilter != nil {
-					roundStr := fmt.Sprintf("%d", *roundFilter)
-					if flagValue, ok := teamData[roundStr]; ok {
-						result[serviceName][teamID][roundStr] = flagValue
-					}
-				} else {
-					// Copia tutti i round
-					for round, flagValue := range teamData {
-						result[serviceName][teamID][round] = flagValue
-					}
-				}
-			}
-		}
-	} else if roundFilter != nil {
-		// Filtro solo per round
-		roundStr := fmt.Sprintf("%d", *roundFilter)
-
-		// Cerca in tutti i servizi e team
-		for serviceName, serviceData := range completeData {
-			for teamID, teamData := range serviceData {
-				if flagValue, ok := teamData[roundStr]; ok {
-					if _, ok := result[serviceName]; !ok {
-						result[serviceName] = make(map[string]map[string]interface{})
-					}
-					if _, ok := result[serviceName][teamID]; !ok {
-						result[serviceName][teamID] = make(map[string]interface{})
-					}
-					result[serviceName][teamID][roundStr] = flagValue
-				}
-			}
-		}
-	} else {
-		// Nessun filtro, ritorna tutto
-		return completeData
 	}
-
 	return result
 }
 
-func retriveFlagIDs(w http.ResponseWriter, r *http.Request) {
-	var ctx context.Context = context.Background()
-	currentRound := db.GetExposedRound()
+func retrieveFlagIDs(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
+	service, team, round := "", "", ""
 
-	services, ok_service := query["service"]
-	if ok_service {
-		if len(services) < 1 {
-			ok_service = false
-		} else {
-			found := false
-			for _, s := range gs.ServiceNames() {
-				if services[0] == s {
-					found = true
-					break
-				}
-			}
-			if !found {
-				http.Error(w, "Invalid request", http.StatusBadRequest)
-				log.Errorf("Error: invalid service %v", services[0])
-				return
-			}
+	if query.Has("service") {
+		service = query.Get("service")
+		if !slices.Contains(gs.ServiceNames(), service) {
+			http.Error(w, "Invalid service", http.StatusBadRequest)
+			return
 		}
 	}
-
-	teamList, ok_team := query["team"]
-	teamId := 0
-	if ok_team {
-		if len(teamList) == 1 {
-			teamParsedId, err := strconv.Atoi(teamList[0])
-			teamId = teamParsedId
-			if err != nil {
-				http.Error(w, "Invalid request", http.StatusBadRequest)
-				log.Errorf("Error: invalid team id %v", teamList[0])
-				return
-			}
-			if gs.TeamByID(teamId) == nil {
-				http.Error(w, "Invalid request", http.StatusBadRequest)
-				log.Errorf("Error: invalid team id %v", teamId)
-				return
-			}
-		} else {
-			ok_team = false
+	if query.Has("team") {
+		id, err := strconv.Atoi(query.Get("team"))
+		if err != nil || gs.TeamByID(id) == nil {
+			http.Error(w, "Invalid team", http.StatusBadRequest)
+			return
 		}
+		team = strconv.Itoa(id)
 	}
-	team := teamIDToIP(teamId)
-	roundList, ok_round := query["round"]
-	var round *uint = nil
-	if ok_round {
-		if len(roundList) == 1 {
-			parsedRound, err := strconv.Atoi(roundList[0])
-			if err != nil {
-				http.Error(w, "Invalid request", http.StatusBadRequest)
-				log.Errorf("Error: invalid round %v", roundList[0])
-				return
-			}
-			round = new(uint)
-			*round = uint(parsedRound)
+	if query.Has("round") {
+		number, err := strconv.Atoi(query.Get("round"))
+		if err != nil {
+			http.Error(w, "Invalid round", http.StatusBadRequest)
+			return
 		}
+		round = strconv.Itoa(number)
 	}
 
-	// Genero la chiave di cache per la risposta filtrata
-	serviceKey := ""
-	if ok_service {
-		serviceKey = services[0]
-	}
-	teamKey := ""
-	if ok_team {
-		teamKey = team
-	}
-	cacheKey := getFlagIDsCacheKey(serviceKey, teamKey, round)
-
-	// Controllo se ho la risposta già filtrata in cache
-	flagIDsFilteredCache.RLock()
-	cachedResponse, found := flagIDsFilteredCache.cache[cacheKey]
-	flagIDsFilteredCache.RUnlock()
-
-	if found {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(cachedResponse)
-		log.Debugf("Serving flag_ids request from filtered cache %v", query)
-		return
-	}
-
-	// Ottieni o aggiorna la cache completa
-	completeData, completeJSON, err := getOrUpdateCompleteCache(ctx, currentRound)
+	tree, rendered, err := attackableFlagIDs(r.Context(), db.GetExposedRound())
 	if err != nil {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		log.Errorf("Error fetching flag_ids: %v", err)
 		return
 	}
-
-	// Se non ci sono filtri, servi la cache completa
-	if !ok_service && !ok_team && round == nil {
+	if service == "" && team == "" && round == "" {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(completeJSON)
-		log.Debugf("Serving flag_ids request from complete cache %v", query)
+		w.Write(rendered)
 		return
 	}
-
-	// Applica i filtri ai dati in cache
-	filteredData := filterCacheData(completeData, serviceKey, teamKey, round)
-
-	// Serializza i dati filtrati
-	var responseBuffer bytes.Buffer
-	enc := json.NewEncoder(&responseBuffer)
-	if err := enc.Encode(filteredData); err != nil {
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		log.Errorf("Error encoding filtered flag_ids: %v", err)
-		return
-	}
-
-	// Salva i dati filtrati in cache
-	responseBytes := responseBuffer.Bytes()
-	flagIDsFilteredCache.Lock()
-	flagIDsFilteredCache.cache[cacheKey] = responseBytes
-	flagIDsFilteredCache.Unlock()
-
-	// Invia la risposta
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(responseBytes)
-	log.Debugf("Serving flag_ids request from newly filtered cache %v", query)
+	writeJSON(w, tree.filter(service, team, round))
 }
 
 func serveFlagIDs() {
 	router := mux.NewRouter()
 
 	router.HandleFunc("/postFlagId", submitFlagID).Methods("POST")
-	router.HandleFunc("/flagIds", retriveFlagIDs).Methods("GET")
+	router.HandleFunc("/flagIds", retrieveFlagIDs).Methods("GET")
 	// Shared checker scratch space, used by checklib instead of the local
 	// `flag_ids/` directory: with distributed checkers PUT_FLAG and GET_FLAG of
 	// the same flag can run on two different machines.
@@ -418,10 +212,8 @@ func serveFlagIDs() {
 
 	log.Noticef("Starting flag_ids server on :8081")
 
-	compressedRouter := compressMiddleware(router)
-
 	srv := &http.Server{
-		Handler:      compressedRouter,
+		Handler:      compressMiddleware(router),
 		Addr:         "0.0.0.0:8081",
 		WriteTimeout: 30 * time.Second,
 		ReadTimeout:  30 * time.Second,
@@ -446,7 +238,7 @@ func storeFlagData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request", http.StatusBadRequest)
 		return
 	}
-	if req.Token != conf.Token || req.Flag == "" {
+	if !validClusterToken(req.Token) || req.Flag == "" {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -467,7 +259,7 @@ func storeFlagData(w http.ResponseWriter, r *http.Request) {
 
 func loadFlagData(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	if query.Get("token") != conf.Token {
+	if !validClusterToken(query.Get("token")) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -481,8 +273,5 @@ func loadFlagData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unknown flag", http.StatusNotFound)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(map[string]interface{}{"data": row.CheckerData.K}); err != nil {
-		log.Errorf("Error encoding checker data: %v", err)
-	}
+	writeJSON(w, map[string]interface{}{"data": row.CheckerData.K})
 }

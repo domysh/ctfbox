@@ -54,9 +54,23 @@ export const ResourcesSection = ({
                 </Text>
             </div>
 
+            {/* Enforced by the router, so it applies whoever runs the boxes. */}
+            <TextInput
+                label="Network bandwidth per team"
+                description="Rate limit applied on the router"
+                placeholder="50mbit"
+                value={config.network_limit_bandwidth}
+                onChange={(event) =>
+                    update({
+                        network_limit_bandwidth:
+                            event.currentTarget.value,
+                    })
+                }
+            />
+
             {config.vm_mode !== "none" && (
                 <>
-                    <SimpleGrid cols={{ base: 1, md: 3 }} spacing="md">
+                    <SimpleGrid cols={{ base: 1, md: 2 }} spacing="md">
                         <TextInput
                             label="CPUs per VM"
                             description="Cores each team box may use"
@@ -72,18 +86,6 @@ export const ResourcesSection = ({
                             value={config.max_vm_mem}
                             onChange={(event) =>
                                 update({ max_vm_mem: event.currentTarget.value })
-                            }
-                        />
-                        <TextInput
-                            label="Network bandwidth per team"
-                            description="Rate limit applied on the router"
-                            placeholder="50mbit"
-                            value={config.network_limit_bandwidth}
-                            onChange={(event) =>
-                                update({
-                                    network_limit_bandwidth:
-                                        event.currentTarget.value,
-                                })
                             }
                         />
                     </SimpleGrid>
